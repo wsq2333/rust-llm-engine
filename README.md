@@ -1,16 +1,16 @@
 # rust-llm-engine
 
-A single-process Rust engine for streaming greedy generation from SmolLM2-135M. On Apple Silicon, it batches prefill and decode on one Metal GPU and shares complete KV pages across requests with common prompt prefixes.
+A single-process Rust engine for streaming greedy generation from SmolLM2-135M. Linux supports the CPU simulator and contiguous reference model. On Apple Silicon, the engine batches prefill and decode on one Metal GPU and shares complete KV pages across requests with common prompt prefixes.
 
-The crate exposes an embedded library, a deterministic CPU replay, a contiguous-KV reference CLI, and an HTTP streaming server. [Milestone verification](docs/designs/2026-12-12-m2-m4-implementation.md#m2-verification)
+The crate exposes an embedded library, a deterministic CPU replay, a contiguous-KV reference CLI, and an HTTP streaming server. [Verification by platform](#verification-by-platform) · [Milestone results](docs/designs/2026-12-12-m2-m4-implementation.md#m2-verification)
 
 ## Run the simulator
 
 With stable Rust installed, run the built-in replay and regression suite from the repository root.
 
 ```sh
-cargo +stable run --bin replay -- abc
-cargo +stable test
+cargo run --locked --bin replay -- abc
+cargo test --locked
 ```
 
 The trace shows B finishing in iteration 2 and C joining A in iteration 3. In iteration 4, cancellation stops C's output while its pages remain pinned. Completion releases the remaining pages. The final line reads `free_pages=8 committed_pages=0`.
@@ -143,3 +143,43 @@ MODEL_DIR="$MODEL_DIR" cargo +stable test --locked --features server -- --includ
 cargo +stable build --locked --features server --bin server
 python3 tests/serving.py target/debug/server "$MODEL_DIR"
 ```
+
+## Verification by platform
+
+Use Linux for CPU-only development. Use Apple Silicon when a change requires Metal execution. The following debug-build results cover [commit 27878f6](https://github.com/wsq2333/rust-llm-engine/commit/27878f6). The suites overlap, so their counts should not be added together.
+
+### Linux CPU
+
+We verified the default build on Ubuntu 24.04.4 LTS, x86-64, with Rust 1.98.1. Formatting and Clippy passed. The A/B/C replay finished with all eight pages free and no outstanding commitments.
+
+| Suite | Result | What it exercised |
+| --- | --- | --- |
+| Default | 16 passed | [10 simulator tests](tests/simulator.rs) for scheduling, admission, cancellation, rollback and completion handling, plus [6 cache tests](tests/prefix.rs) for sharing, divergent misses, eviction and failed prefill |
+| CPU model without weights | 17 passed, 1 ignored | The default suite and rejection of modified configuration, tokenizer and weight files. The ignored test requires the pinned snapshot. |
+| CPU model with pinned weights | **18 passed, 0 ignored** | [Contiguous FP32 inference](tests/model.rs) matched the input IDs and all 30 generated IDs in the [four Transformers fixtures](tests/fixtures/smollm2-135m.json). The test also checked EOS, length limits, exact context fit, overflow rejection and commitment cleanup. |
+
+Run these commands in the Linux checkout. The final command assumes `MODEL_DIR` points to the [pinned snapshot](#generate-with-the-contiguous-model-backend).
+
+```sh
+cargo fmt --check
+cargo build --locked
+cargo clippy --locked --all-targets --no-deps -- -D warnings
+cargo test --locked
+cargo test --locked --features model
+MODEL_DIR="$MODEL_DIR" RAYON_NUM_THREADS=2 cargo test --locked --features model -- --include-ignored --test-threads=1
+```
+
+**Supplemental Linux checks.** Four more test cases passed in temporary harnesses outside the standard Cargo suites. The [two socket tests](src/bin/server/socket_tests.rs) ran with Metal startup omitted and verified that blocked tokenizers and a stalled reader did not stop other streams. The [two completion tests](tests/metal_completion.rs) exercised the generic tracker with injected statuses and the Metal 0.27 status enum, with the native adapter omitted. The checked-in `server` feature still enables `metal`. These checks do not establish Linux support for the GPU server.
+
+### Apple Silicon and Metal
+
+The earlier Apple M5 run on macOS 26.2 passed **26 Rust tests** with the `server` feature and ignored tests enabled. This includes the same 18 cases with contiguous inference on Metal, the four socket and injected-status cases, and four GPU-specific cases. The [server verification commands](#serve-streaming-requests) also run a separate Python loopback test.
+
+| Check | Observed result |
+| --- | --- |
+| [Contiguous inference](tests/model.rs) and [mixed paged batches](tests/paged.rs) | Both matched all 30 greedy output token IDs across four independent Transformers fixtures. |
+| [Paged attention](src/paged/attention.rs) | Noncontiguous physical pages 3 and 0 produced the expected causal means of 1, 2 and 4. |
+| [Cancellation during GPU execution](tests/paged.rs) | A Metal shared event held submitted work during cancellation. The cancelled request emitted no token, its peer matched the reference, and a later request reused the full pool. |
+| [Live HTTP streaming](tests/serving.py) | Repeating the prompt reduced computed prefill positions from 13 to 5 with identical output. Of 40 concurrent requests, 33 were accepted and 7 received HTTP 429. Disconnecting the 33 clients released all active pages and commitments. |
+
+In two local runs, eight oversized prompts produced maximum token gaps of 15.2 and 13.8 ms during an active stream. The corresponding runs without the burst measured 15.0 and 14.2 ms. These timings describe the local workload. Execution failures were injected in tests. No physical GPU fault was induced. [Reliability test details](docs/designs/2026-12-12-inference-reliability.md#verification-on-2026-12-12)
