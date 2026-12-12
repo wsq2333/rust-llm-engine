@@ -4,6 +4,56 @@ A single-GPU inference engine under design in Rust. The goal is to let concurren
 
 **Project status.** The high-level design is awaiting review. The first planned deliverable is a CPU simulator that can replay scheduling and page reclamation before a model or GPU is needed.
 
+## Planned architecture
+
+### Single-process MVP
+
+The request interface, EngineCore, scheduler, KV manager, and model backend run in one Rust process. Prefill computes KV for prompt tokens, and decode uses that KV to generate subsequent tokens. Both run through the same backend, which owns the model weights and KV tensors on one GPU. M1 exercises the same engine loop with a CPU simulator.
+
+```mermaid
+flowchart TD
+    clients["Rust callers · CLI · HTTP clients (M4)"]
+    api["Request interface"]
+    core["EngineCore"]
+    sched["Scheduler"]
+    kv["KV management: BlockPool and PrefixCache"]
+    backend["ModelBackend"]
+    sim["CPU simulator (M1)"]
+    gpu["Single GPU: model weights and KV tensors (M2 onward)"]
+
+    clients <-->|"requests and token streams"| api
+    api -->|"submit or cancel"| core
+    core -->|"tokens and termination reason"| api
+    core <-->|"request progress and batch selection"| sched
+    core <-->|"page reservations and prefix lookup"| kv
+    core -->|"BatchPlan"| backend
+    backend -->|"completion and sampled tokens"| core
+    backend --> sim
+    backend --> gpu
+```
+
+| Component | Responsibility |
+| --- | --- |
+| Request interface | Tokenizes prompts, checks length limits, and gives each caller a handle to stream tokens or cancel. Bounded queues limit pending work and buffered output. |
+| EngineCore | Owns request progress and the single in-flight batch. At each iteration boundary it applies cancellations, commits completed work, and delivers output. |
+| Scheduler | Selects one input position per active decode, then uses the remaining token budget for chunks of waiting prompts. |
+| BlockPool | Tracks page capacity, reservations, and references on the CPU. A page can be reused when requests, the prefix cache, and in-flight work have all released it. |
+| PrefixCache | Uses a radix tree to find complete KV pages shared with an earlier prompt. A hit lets the scheduler skip those prefill positions. |
+| ModelBackend | Executes a batch plan and reports completion. The simulator controls completion timing for tests. The GPU backend runs the model, stores the KV tensors, and returns greedily selected tokens. |
+
+### Future multi-process deployment
+
+Beyond the MVP, we are considering a standalone API server, an EngineCore process, a scheduler process, and one or more worker processes for prefill and decode.
+
+```mermaid
+flowchart LR
+    api["API server"] <-->|"requests, cancellations, tokens"| core["EngineCore"]
+    core <-->|"request progress and batch plans"| sched["Scheduler"]
+    core <-->|"batch dispatch and results"| workers["Prefill / decode workers"]
+```
+
+The API server would own client connections and streaming. EngineCore would own request lifecycles, consult the scheduler for each batch, and dispatch work to the workers. The workers could handle both phases or specialize by phase. Separate prefill and decode workers would need a way for the decode worker to access the KV produced during prefill and acknowledge when those pages can be released.
+
 ## Roadmap
 
 | Milestone | Deliverable |
@@ -11,6 +61,6 @@ A single-GPU inference engine under design in Rust. The goal is to let concurren
 | M1 | Simulate continuous batching, chunked prefill, cancellation, and KV page ownership. |
 | M2 | Stream greedy output through a local CLI and compare token IDs with a reference model using contiguous KV storage. |
 | M3 | Run mixed prefill and decode in a single GPU batch using paged KV storage. |
-| M4 | Reuse complete prompt pages through a radix tree and expose an HTTP streaming interface. |
+| M4 | Reuse complete prompt pages through a radix tree and expose HTTP streaming from the engine process. |
 
 The design explains how a request enters a batch, when its pages become reusable, and what evidence each milestone requires. [English high-level design](docs/designs/2026-12-12-single-gpu-engine.en.md) · [Chinese version](docs/designs/2026-12-12-single-gpu-engine.md)
