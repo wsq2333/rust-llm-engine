@@ -8,6 +8,8 @@ A single-GPU inference engine under design in Rust. The goal is to let concurren
 
 ### Single-process MVP
 
+The [single-process design](docs/designs/2026-12-12-single-process-mode.md) defines component ownership, core data structures, and correctness invariants. The [M1 task breakdown](docs/designs/2026-12-12-m1-scheduling-simulator.md) maps the simulator to implementation and acceptance tests.
+
 The request interface, EngineCore, scheduler, KV manager, and model backend run in one Rust process. Prefill computes KV for prompt tokens, and decode uses that KV to generate subsequent tokens. Both run through the same backend, which owns the model weights and KV tensors on one GPU. M1 exercises the same engine loop with a CPU simulator.
 
 ```mermaid
