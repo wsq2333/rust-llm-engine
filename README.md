@@ -56,6 +56,12 @@ flowchart TD
 | PrefixCache | Uses a radix tree to find complete KV pages shared with an earlier prompt. A hit lets the scheduler skip those prefill positions. |
 | ModelBackend | Executes a batch plan and reports completion. The simulator controls completion timing for tests. The GPU backend runs the model, stores the KV tensors, and returns greedily selected tokens. |
 
+### Embedded and standalone entry points
+
+M1 uses one Cargo package. Embedded callers drive `EngineCore` through `src/lib.rs`, and the replay CLI in `src/main.rs` uses the same library. When HTTP serving arrives in M4, add `src/bin/server.rs` to drive the engine and stream responses, and move the replay entry point to `src/bin/replay.rs`. Both binaries can live in the same package.
+
+Consider a Cargo workspace when a component needs an independent deployment lifecycle or a separate build dependency set, such as a GPU worker whose runtime dependencies should be isolated from embedded callers. [Workspace split criteria](docs/designs/2026-12-12-single-process-mode.md#cargo-packaging-and-entry-points)
+
 ### Future multi-process deployment
 
 Beyond the MVP, we are considering a standalone API server, an EngineCore process, a scheduler process, and one or more worker processes for prefill and decode.

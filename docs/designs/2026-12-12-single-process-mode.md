@@ -12,6 +12,19 @@ M1 proves scheduling and ownership using token IDs and scripted completions on a
 
 ## Execution and ownership
 
+### Cargo packaging and entry points
+
+| Stage | Package layout | Who drives the engine |
+| --- | --- | --- |
+| M1 embedded use and replay | One Cargo package with the library in `src/lib.rs` and the `replay` binary in `src/main.rs`. | The embedding application or replay driver submits commands and advances the engine loop. |
+| M4 standalone HTTP serving | Add `src/bin/server.rs` to the package and move the replay entry point to `src/bin/replay.rs` at that time. Preserve the `replay` binary name. | The server owns startup, shutdown, and the event loop. Its HTTP layer translates submissions, disconnects, and output events into library calls and streamed responses. |
+
+Both entry points use the library’s scheduling, cancellation, and KV ownership rules. Multiple binaries can share one package for as long as their deployment and build requirements fit.
+
+Split out a workspace member when a component needs independent deployment or a distinct set of build dependencies. For example, a separately deployed worker could own the GPU runtime dependencies while the API server builds with only the request and streaming dependencies. Before moving execution across processes, define the messages for dispatch, cancellation, and completion, including which acknowledgement permits KV page reuse. Extract the component that meets the criterion and keep the shared engine library available to embedded callers.
+
+### Engine loop
+
 One Cargo package provides a library and CLI. The request interface accepts commands while a batch runs. A single EngineCore event loop owns mutable request and pool state. The scheduler reads a snapshot and selects work. The core asks the pool to reserve pages, builds the final plan, and calls the backend. The backend owns execution and signals when its last access to the batch has finished. This division works with an explicitly stepped M1 simulator and with asynchronous device completion.
 
 **Prefill** consumes prompt positions and builds their attention keys and values (KV). A long prompt can span iterations. **Decode** consumes the previous sample, appends its KV, and produces one new sample. **Continuous batching** means membership can change at every completed iteration. The scheduler gives each active decode one position, then spends the remaining budget on prefill in FIFO order. Saturated decode can delay prefill; queue time makes this tradeoff observable.
