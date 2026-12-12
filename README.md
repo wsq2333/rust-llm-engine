@@ -2,7 +2,20 @@
 
 A single-GPU inference engine under design in Rust. The goal is to let concurrent callers stream tokens from one decoder-only language model, share the KV cache for common prompt prefixes, and cancel a request while other requests continue decoding.
 
-**Project status.** The high-level design is awaiting review. The first planned deliverable is a CPU simulator that can replay scheduling and page reclamation before a model or GPU is needed.
+**Project status.** M1 provides a deterministic CPU simulator. The library schedules batches, streams scripted tokens, and tracks KV page ownership through cancellation and backend completion. Real model execution starts in M2.
+
+## Run the simulator
+
+With stable Rust installed, run the built-in replay and regression suite from the repository root.
+
+```sh
+cargo +stable run --bin replay -- abc
+cargo +stable test
+```
+
+The trace shows B finishing in iteration 2 and C joining A in iteration 3. In iteration 4, cancellation stops C's output while its pages remain pinned. Completion releases the remaining pages. The final line reads `free_pages=8 committed_pages=0`.
+
+The library exposes a manually stepped `EngineCore`. Submit token IDs and a sample script, call `dispatch`, and pass the simulator's `completion` to `complete` when the batch should finish. Request handles support cancellation and bounded token streams. An exhausted script produces EOS. Use `drain_trace` to consume recorded events between steps.
 
 ## Planned architecture
 

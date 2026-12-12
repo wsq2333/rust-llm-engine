@@ -1,6 +1,6 @@
 # Single-process engine design
 
-**Status** Proposed for review · **Date** 2026-12-12 · **Baseline** main at `3093438` (documentation only) · **Reading time** About seven minutes
+**Status** M1 approved and implemented, M2–M4 proposed · **Date** 2026-12-12 · **Design baseline** main at `3093438` · **Reading time** About seven minutes
 
 The [proposed project architecture](../../README.md#planned-architecture) shows the deployment boundaries. The [high-level design](2026-12-12-single-gpu-engine.en.md) describes the four milestones. The [M1 implementation tasks](2026-12-12-m1-scheduling-simulator.md#implementation-tasks-in-dependency-order) build the first executable version of the loop described here.
 
@@ -54,4 +54,4 @@ These are proposed types and fields. Page IDs identify metadata on the CPU. The 
 
 ## Review and verification
 
-The first executable acceptance case is the [four-iteration A/B/C replay](2026-12-12-m1-scheduling-simulator.md#worked-acceptance-scenario). It exercises slot reuse, mixed prefill/decode, cancellation during execution, and final reclamation. The [M1 task table](2026-12-12-m1-scheduling-simulator.md#implementation-tasks-in-dependency-order) assigns the remaining boundary and failure checks. For M2–M4 the [milestone acceptance criteria](2026-12-12-single-gpu-engine.en.md#milestones-and-acceptance-evidence) add model output comparisons, device traces, and cache accounting. These checks are planned.
+The [four-iteration A/B/C replay and M1 verification](2026-12-12-m1-scheduling-simulator.md#worked-acceptance-scenario) cover slot reuse, mixed prefill/decode, cancellation during execution, and final reclamation. For M2–M4 the [planned milestone acceptance criteria](2026-12-12-single-gpu-engine.en.md#milestones-and-acceptance-evidence) add model output comparisons, device traces, and cache accounting.

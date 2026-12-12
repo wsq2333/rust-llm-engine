@@ -1,6 +1,6 @@
 # M1 design for a deterministic scheduling simulator
 
-**Status** Awaiting review · **Date** 2026-12-12 · **Baseline** main at 3093438 (documentation only) · **Reading time** About five minutes. [Project design](2026-12-12-single-gpu-engine.en.md)
+**Status** M1 implemented and verified · **Approval** 2026-12-12 for tasks 1–6 · **Design baseline** main at 3093438 · **Reading time** About five minutes. [Project design](2026-12-12-single-gpu-engine.en.md)
 
 ## Deliverable
 
@@ -43,4 +43,6 @@ Use two running slots, three input positions per iteration, two positions per pa
 | 3 | Decode A and prefill C positions 0 and 1 | C joins immediately. The partial prefill consumes the remaining budget and emits no token. |
 | 4 | Decode A and prefill C position 2 | Hold the batch and cancel C. C’s pages remain pinned. On completion, A emits its final token, C emits none, and all eight pages are free. |
 
-This trace and the task-level checks are the proposed M1 acceptance criteria. The decision requested is approval to implement tasks 1–6 in the single-process simulator.
+## Verification
+
+The [library and CLI regression suite](../../tests/simulator.rs) passed the four-iteration scenario, repeatable CLI output, capacity and queue limits, rollback and retry, stale or malformed completion, synchronization after unknown completion, and slow-consumer isolation. The CLI finished with all eight pages free and zero outstanding commitments. The [README](../../README.md#run-the-simulator) gives the replay and test commands.
