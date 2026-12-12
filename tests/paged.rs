@@ -147,3 +147,95 @@ fn shared_gpu_pages_survive_cancellation_and_eviction() -> Result<()> {
     assert_eq!(core.committed_pages(), 0);
     Ok(())
 }
+
+#[test]
+#[ignore = "requires Metal and MODEL_DIR"]
+fn disconnect_while_metal_is_waiting() -> Result<()> {
+    use std::time::{Duration, Instant};
+    let dir = PathBuf::from(env::var("MODEL_DIR")?);
+    let device = Device::new_metal(0)?;
+    let model = PagedBackend::load(&dir, device.clone(), 2, 6)?;
+    let cfg = EngineConfig {
+        context_limit: 12,
+        token_budget: 8,
+        running_limit: 2,
+        waiting_limit: 2,
+        output_capacity: 4,
+        page_size: 2,
+        page_count: 6,
+    };
+    let mut core = EngineCore::new(cfg, model)?.with_prefix_cache()?;
+    let peer = core.enqueue(RequestSpec {
+        prompt: vec![504, 3575, 282, 4649, 314],
+        max_new_tokens: 2,
+    })?;
+    let victim = core.enqueue(RequestSpec {
+        prompt: vec![20, 21, 22],
+        max_new_tokens: 1,
+    })?;
+
+    // This event is encoded in the first command buffer of the actual batch.
+    // Value 1 proves that it was submitted. Only the cancelling thread signals 2.
+    let metal = device.as_metal_device()?;
+    let event = metal.new_shared_event();
+    let buffer = metal.command_buffer()?;
+    buffer.encode_signal_event(&event, 1);
+    buffer.encode_wait_for_event(&event, 2);
+    let cancel = victim.clone();
+    struct ReleaseGate(metal::SharedEvent);
+    impl Drop for ReleaseGate {
+        fn drop(&mut self) {
+            self.0.set_signaled_value(2);
+        }
+    }
+    let controller = std::thread::spawn(move || {
+        let gate = ReleaseGate(event);
+        let event = &gate.0;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while event.signaled_value() < 1 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_micros(100));
+        }
+        let submitted = event.signaled_value() == 1;
+        if submitted {
+            cancel.cancel();
+        }
+        submitted
+    });
+    let dispatched = core.dispatch();
+    assert!(controller.join().unwrap(), "GPU did not reach the gate");
+    dispatched?;
+    core.complete(core.completion().unwrap())?;
+    assert_eq!(
+        victim.next_event(),
+        Some(OutputEvent::End(Terminal::Cancelled))
+    );
+    assert_eq!(core.metrics().active_pages, 3);
+    while peer.terminal().is_none() {
+        core.dispatch()?;
+        core.complete(core.completion().unwrap())?;
+    }
+    assert_eq!(
+        std::iter::from_fn(|| peer.pop_token()).collect::<Vec<_>>(),
+        [260, 3575]
+    );
+    assert_eq!(
+        (core.metrics().active_pages, core.committed_pages()),
+        (0, 0)
+    );
+
+    // A request spanning the whole pool exercises reuse of the cancelled pages.
+    let next = core.enqueue(RequestSpec {
+        prompt: vec![32; 11],
+        max_new_tokens: 1,
+    })?;
+    while next.terminal().is_none() {
+        core.dispatch()?;
+        core.complete(core.completion().unwrap())?;
+    }
+    assert_eq!(next.terminal(), Some(Terminal::Length));
+    assert_eq!(
+        (core.metrics().active_pages, core.committed_pages()),
+        (0, 0)
+    );
+    Ok(())
+}

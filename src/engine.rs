@@ -230,10 +230,12 @@ impl<B: ModelBackend> EngineCore<B> {
                     return Err(Error::ReservationFailed);
                 }
                 if self.pool.free_count() == 0
-                    && let Some(block) = self.cache.as_mut().and_then(|c| c.evict(&mut self.pool))
+                    && let Some(cache) = self.cache.as_mut()
                 {
-                    self.metrics.evictions += 1;
-                    self.trace.push(TraceEvent::Evict(block));
+                    for block in cache.evict(&mut self.pool) {
+                        self.metrics.evictions += 1;
+                        self.trace.push(TraceEvent::Evict(block));
+                    }
                 }
                 let block = self.pool.acquire().ok_or(Error::ReservationFailed)?;
                 r.blocks.push(block);

@@ -45,7 +45,7 @@ impl BlockPool {
             .count()
     }
     pub fn uncache(&mut self, id: BlockId) {
-        debug_assert!(self.cache_only(id));
+        debug_assert!(self.pages[id.0].cached);
         self.pages[id.0].cached = false;
         self.recycle(id);
     }

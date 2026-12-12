@@ -1,19 +1,56 @@
 //! Contiguous, single-sequence FP32 reference backend.
 use crate::{BatchCompletion, BatchPlan, EngineConfig, Error, ModelBackend, RequestId};
-use anyhow::{Result, anyhow, ensure};
+use anyhow::{Context, Result, anyhow, ensure};
 use candle_core::{DType, Device, Tensor};
 use candle_nn::VarBuilder;
 use candle_transformers::models::llama::{Cache, Config, Llama, LlamaConfig, LlamaEosToks};
+use sha2::{Digest, Sha256};
 use std::{collections::BTreeMap, fs, path::Path};
 use tokenizers::Tokenizer;
 
 pub const SNAPSHOT: &str = "93efa2f097d58c2a74874c7e644dbc9b0cee75a2";
 
-pub fn tokenizer(dir: &Path) -> Result<Tokenizer> {
-    Tokenizer::from_file(dir.join("tokenizer.json")).map_err(|e| anyhow!("{e}"))
+// Byte digests for the assets consumed from SNAPSHOT. Parse the verified buffer
+// directly so a path replacement cannot change the bytes after verification.
+const CONFIG: (&str, &str) = (
+    "config.json",
+    "1d556eab73b69c7f11f64c557a2f9c6f440bd4c6b89bb2584a6b498c92603843",
+);
+const TOKENIZER: (&str, &str) = (
+    "tokenizer.json",
+    "9ca9acddb6525a194ec8ac7a87f24fbba7232a9a15ffa1af0c1224fcd888e47c",
+);
+const WEIGHTS: (&str, &str) = (
+    "model.safetensors",
+    "80521b40281d6ce74e35c9282c22539e75aa0ac8578892b2a59955ef78d55da1",
+);
+
+fn asset(dir: &Path, (file, expected): (&str, &str)) -> Result<Vec<u8>> {
+    let bytes =
+        fs::read(dir.join(file)).with_context(|| format!("reading {file} for {SNAPSHOT}"))?;
+    ensure!(
+        format!("{:x}", Sha256::digest(&bytes)) == expected,
+        "{file} SHA-256 mismatch for SmolLM2 revision {SNAPSHOT}"
+    );
+    Ok(bytes)
 }
+
+pub fn tokenizer(dir: &Path) -> Result<Tokenizer> {
+    Tokenizer::from_bytes(asset(dir, TOKENIZER)?).map_err(|e| anyhow!("{e}"))
+}
+
+pub(crate) fn finish_loading(device: &Device) -> Result<()> {
+    #[cfg(all(feature = "metal", target_os = "macos"))]
+    if device.is_metal() {
+        device.as_metal_device()?.synchronize_checked()?;
+        return Ok(());
+    }
+    device.synchronize()?;
+    Ok(())
+}
+
 pub(crate) fn weights(dir: &Path, device: &Device) -> Result<(Config, VarBuilder<'static>)> {
-    let cfg: LlamaConfig = serde_json::from_slice(&fs::read(dir.join("config.json"))?)?;
+    let cfg: LlamaConfig = serde_json::from_slice(&asset(dir, CONFIG)?)?;
     let cfg = cfg.into_config(false);
     ensure!(
         cfg.hidden_size == 576
@@ -24,11 +61,7 @@ pub(crate) fn weights(dir: &Path, device: &Device) -> Result<(Config, VarBuilder
             && matches!(cfg.eos_token_id, Some(LlamaEosToks::Single(0))),
         "expected the pinned SmolLM2-135M snapshot"
     );
-    let vb = VarBuilder::from_buffered_safetensors(
-        fs::read(dir.join("model.safetensors"))?,
-        DType::F32,
-        device,
-    )?;
+    let vb = VarBuilder::from_buffered_safetensors(asset(dir, WEIGHTS)?, DType::F32, device)?;
     Ok((cfg, vb))
 }
 pub struct ContiguousBackend {
@@ -42,6 +75,7 @@ impl ContiguousBackend {
     pub fn load(dir: &Path, device: Device) -> Result<Self> {
         let (config, vb) = weights(dir, &device)?;
         let model = Llama::load(vb, &config)?;
+        finish_loading(&device)?;
         Ok(Self {
             model,
             config,
@@ -137,5 +171,24 @@ impl ModelBackend for ContiguousBackend {
         self.device
             .synchronize()
             .map_err(|e| Error::DeviceFailure(e.to_string()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn changed_snapshot_files_are_rejected() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!("snapshot-check-{}", std::process::id()));
+        fs::create_dir(&dir)?;
+        for entry in [CONFIG, TOKENIZER, WEIGHTS] {
+            fs::write(dir.join(entry.0), b"wrong revision")?;
+            let message = asset(&dir, entry).unwrap_err().to_string();
+            assert!(message.contains(entry.0) && message.contains(SNAPSHOT));
+            fs::remove_file(dir.join(entry.0))?;
+        }
+        fs::remove_dir(dir)?;
+        Ok(())
     }
 }

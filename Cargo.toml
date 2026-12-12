@@ -10,10 +10,11 @@ path = "src/bin/replay.rs"
 
 [features]
 server = ["metal","dep:axum","dep:tokio","dep:async-stream","dep:serde"]
-model = ["dep:candle-core", "dep:candle-nn", "dep:candle-transformers", "dep:tokenizers", "dep:serde_json", "dep:anyhow"]
+model = ["dep:sha2", "dep:candle-core", "dep:candle-nn", "dep:candle-transformers", "dep:tokenizers", "dep:serde_json", "dep:anyhow"]
 metal = ["dep:metal", "model", "candle-core/metal", "candle-nn/metal", "candle-transformers/metal"]
 
 [dependencies]
+sha2 = { version = "0.10", optional = true }
 axum = { version = "0.8", optional = true }
 tokio = { version = "1", features = ["rt-multi-thread","macros","net","sync","time"], optional = true }
 async-stream = { version = "0.3", optional = true }
@@ -36,3 +37,10 @@ metal = { version = "0.27", optional = true }
 name = "server"
 path = "src/bin/server.rs"
 required-features = ["server"]
+
+[patch.crates-io]
+candle-core = { path = "vendor/candle-core" }
+
+# Hash the 269 MB pinned checkpoint once per load, including in debug builds.
+[profile.dev.package.sha2]
+opt-level = 3

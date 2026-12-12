@@ -88,7 +88,7 @@ The design explains how a request enters a batch, when its pages become reusable
 
 ## Generate with the contiguous model backend
 
-Use a local snapshot of `HuggingFaceTB/SmolLM2-135M` at revision `93efa2f097d58c2a74874c7e644dbc9b0cee75a2`. The generator reads `config.json`, `tokenizer.json`, and `model.safetensors` from that directory. On Apple Silicon, enable Metal to run FP32 greedy generation on the GPU. The `model` feature alone selects the CPU.
+Use a local snapshot of `HuggingFaceTB/SmolLM2-135M` at revision `93efa2f097d58c2a74874c7e644dbc9b0cee75a2`. The generator reads `config.json`, `tokenizer.json`, and `model.safetensors` from that directory. Each loader checks SHA-256 before parsing. Edited or mixed revisions fail at startup, even when tensor shapes match. On Apple Silicon, enable Metal to run FP32 greedy generation on the GPU. The `model` feature alone selects the CPU.
 
 ```sh
 cargo +stable run --locked --features metal --bin generate -- "$MODEL_DIR" "The capital of France is" 8
@@ -104,6 +104,8 @@ On Apple Silicon, construct `paged::PagedBackend` with the checkpoint directory,
 ```sh
 MODEL_DIR="$MODEL_DIR" cargo +stable test --locked --features metal --test paged -- --ignored --nocapture
 ```
+
+The [local Candle patch](vendor/candle-core/README.md) checks intermediate Metal command buffers and readbacks before the engine can publish results. If embedding the engine in another Cargo workspace, apply the same `[patch.crates-io]` at that workspace root with a path to this checkout's `vendor/candle-core`.
 
 To capture the mixed batch, also set `MTL_CAPTURE_ENABLED=1` and `METAL_TRACE_PATH` to a new absolute path ending in `.gputrace`.
 
@@ -121,7 +123,18 @@ curl -N http://127.0.0.1:8080/generate \
   -d '{"prompt":"The capital of France is","max_new_tokens":8}'
 ```
 
-Disconnecting cancels the request. HTTP 429 indicates a full queue. `GET /metrics` reports prefix hits, computed prefill positions, queue time, batch size, evictions, cancellations, and physical page usage. Each server instance owns its prefix cache. Embedded callers can opt in using `with_prefix_cache()` on a paged engine.
+Two CPU workers encode prompts outside the engine driver. The tokenizer intake, tokenized command queue and engine waiting queue each hold up to 32 pending requests. A short prompt can finish encoding ahead of a longer prompt. The engine admits requests in enqueue order. Disconnecting cancels the request. A full queue returns HTTP 429.
+
+Each server instance owns its prefix cache. Embedded callers can opt in using `with_prefix_cache()` on a paged engine. `GET /metrics` reports prefix hits, computed prefill positions, batch size, evictions, cancellations, physical page usage and cumulative timings in microseconds.
+
+| Timing | Interval | Count |
+| --- | --- | --- |
+| `tokenizer_queue_micros` | Intake submission to start of encoding | `encodes` |
+| `tokenize_micros` | Encoding including token ID extraction | `encodes` |
+| `driver_queue_micros` | Tokenized command submission to driver receipt | `driver_commands` |
+| `queue_micros` | Engine enqueue to admission | `admitted` |
+
+Each stage counts the work it completes. Encoding includes failed encodes and prompts later rejected for length. Jobs abandoned before encoding do not contribute. The [reliability design](docs/designs/2026-12-12-inference-reliability.md) covers error handling, cancellation and cache pressure.
 
 Run the full Rust suite on a Metal-capable machine and the real-model HTTP checks against loopback with these commands.
 

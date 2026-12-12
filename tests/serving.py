@@ -60,6 +60,46 @@ def wait_metrics(port, predicate):
     raise AssertionError(result)
 
 
+def measure_gaps(port, burst):
+    """Measure a live decode stream while oversized prompts are rejected."""
+    def oversized(_):
+        conn, response = request(port, " a" * 29000, 1)
+        try:
+            return response.status
+        finally:
+            response.close()
+            conn.close()
+
+    before = metrics(port)
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        conn, response = request(port, "The capital of France is", 32)
+        try:
+            assert response.status == 200
+            times, ids, jobs = [], [], []
+            for line in response:
+                if not line.startswith(b"data: "):
+                    continue
+                event = json.loads(line[6:])
+                if "id" in event:
+                    times.append(time.monotonic())
+                    ids.append(event["id"])
+                    if burst and len(ids) == 3:
+                        jobs = [pool.submit(oversized, i) for i in range(8)]
+            assert len(ids) == 32 and event["reason"] == "Length"
+            assert all(job.result() == 400 for job in jobs)
+        finally:
+            response.close()
+            conn.close()
+    after = metrics(port)
+    assert after["encodes"] - before["encodes"] == 1 + len(jobs)
+    assert after["driver_commands"] - before["driver_commands"] == 1 + len(jobs)
+    for field in ("tokenizer_queue_micros", "tokenize_micros", "driver_queue_micros"):
+        assert after[field] >= before[field]
+    maximum = max(b - a for a, b in zip(times, times[1:])) * 1000
+    print(f"oversized prompts {len(jobs)}, max token gap {maximum:.1f} ms")
+    return ids
+
+
 def run(port):
     prompt = "The capital of France is the capital of France and the capital of"
     cold = stream(port, prompt, 8)
@@ -85,10 +125,11 @@ def run(port):
                 conn.sock.shutdown(socket.SHUT_RDWR)
             response.close()
             conn.close()
-    stats = wait_metrics(port, lambda m: m["cancellations"] > 0 and m["committed_pages"] == 0)
+    stats = wait_metrics(port, lambda m: m["cancellations"] == statuses.count(200) and m["committed_pages"] == 0)
     assert stats["active_pages"] == 0
     assert stream(port, "The capital of France is", 2) == [260,3575]
     print("disconnected requests cancelled", stats["cancellations"])
+    assert measure_gaps(port, False) == measure_gaps(port, True)
 
 
 if __name__ == "__main__":

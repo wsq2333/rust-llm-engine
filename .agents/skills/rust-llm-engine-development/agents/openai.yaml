@@ -1,0 +1,4 @@
+interface:
+  display_name: "Rust LLM Engine Development"
+  short_description: "Check inference correctness, latency and KV ownership"
+  default_prompt: "Use $rust-llm-engine-development to implement a change to this engine and verify the affected invariants."

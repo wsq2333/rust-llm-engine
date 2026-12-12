@@ -90,15 +90,12 @@ async fn stalled_socket_does_not_stop_other_streams() -> Result<()> {
     let core = EngineCore::new(cfg, PieceBackend::default())?;
     let (send, rx) = mpsc::sync_channel(4);
     let (progress, mut obs) = watch::channel(core.metrics());
-    let app = App {
-        commands: send,
-        progress: obs.clone(),
-        tokenizer: tok.clone(),
-    };
+    let app = App::new(send, tok, obs.clone())?;
+    let metrics = app.intake.metrics.clone();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
     let addr = listener.local_addr()?;
     let http = tokio::spawn(async move { axum::serve(listener, router(app)).await });
-    let worker = thread::spawn(move || driver(core, tok, rx, progress, 4));
+    let worker = thread::spawn(move || driver(core, metrics, rx, progress, 4));
     let slow = tokio::task::spawn_blocking(move || open(addr, 1023)).await??;
     tokio::time::timeout(
         Duration::from_secs(5),
@@ -121,5 +118,78 @@ async fn stalled_socket_does_not_stop_other_streams() -> Result<()> {
     http.abort();
     let _ = http.await;
     worker.join().unwrap()?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn held_encoders_do_not_block_decode_or_expand_the_queue() -> Result<()> {
+    let cfg = EngineConfig {
+        context_limit: 8,
+        token_budget: 2,
+        running_limit: 1,
+        waiting_limit: 2,
+        output_capacity: 4,
+        page_size: 2,
+        page_count: 4,
+    };
+    let mut core = EngineCore::new(cfg, SimBackend::new(0))?;
+    let active = core.submit(
+        RequestSpec {
+            prompt: vec![1],
+            max_new_tokens: 3,
+        },
+        vec![4, 5, 6],
+    )?;
+    core.dispatch()?;
+    core.complete(core.completion().unwrap())?;
+    assert_eq!(active.pop_token(), Some(4));
+
+    let (tx, rx) = mpsc::sync_channel(2);
+    let (started, held) = mpsc::channel();
+    let intake = Intake::start(tx, move |_| {
+        let (release, gate) = mpsc::channel();
+        started.send(release).unwrap();
+        gate.recv_timeout(Duration::from_secs(5))
+            .expect("test failed to release encoder");
+        Err(StatusCode::BAD_REQUEST)
+    })?;
+    let submit = || {
+        let (reply, answer) = oneshot::channel();
+        intake.submit(
+            Generate {
+                prompt: "test".into(),
+                max_new_tokens: 1,
+            },
+            reply,
+        )?;
+        Ok::<_, StatusCode>(answer)
+    };
+    let first = submit().unwrap();
+    let second = submit().unwrap();
+    let gates = [
+        held.recv_timeout(Duration::from_secs(2))?,
+        held.recv_timeout(Duration::from_secs(2))?,
+    ];
+    drop(first); // An abandoned encode must keep its slot until it exits.
+    let queued: Vec<_> = (0..32).map(|_| submit().unwrap()).collect();
+    assert!(matches!(submit(), Err(StatusCode::TOO_MANY_REQUESTS)));
+    drop(queued);
+
+    let (progress, mut obs) = watch::channel(core.metrics());
+    let metrics = intake.metrics.clone();
+    let worker = thread::spawn(move || driver(core, metrics, rx, progress, 2));
+    tokio::time::timeout(Duration::from_secs(2), obs.wait_for(|m| m.batches == 3)).await??;
+    assert_eq!(active.terminal(), Some(Terminal::Length));
+    assert_eq!((active.pop_token(), active.pop_token()), (Some(5), Some(6)));
+    for gate in gates {
+        gate.send(())?;
+    }
+    assert!(matches!(second.await?, Err(StatusCode::BAD_REQUEST)));
+    let metrics = intake.metrics.clone();
+    drop(intake);
+    worker.join().unwrap()?;
+    let snapshot = serde_json::to_value(metrics.snapshot())?;
+    assert_eq!(snapshot["encodes"], 2);
+    assert_eq!(snapshot["driver_commands"], 0);
     Ok(())
 }

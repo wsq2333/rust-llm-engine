@@ -12,7 +12,10 @@ use axum::{
 };
 use candle_core::Device;
 use rust_llm_engine::{model::tokenizer, paged::PagedBackend, *};
-use serde::Deserialize;
+#[path = "server/intake.rs"]
+mod intake;
+use intake::{Command, Intake, Metrics};
+use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::{
     convert::Infallible,
@@ -38,48 +41,67 @@ impl Drop for StreamRequest {
         self.0.cancel();
     }
 }
-struct Command {
-    input: Generate,
-    reply: oneshot::Sender<Result<StreamRequest, StatusCode>>,
-}
 #[derive(Clone)]
 struct App {
-    commands: mpsc::SyncSender<Command>,
+    intake: Intake,
     tokenizer: Arc<Tokenizer>,
     progress: watch::Receiver<EngineMetrics>,
 }
-fn accept<B: ModelBackend>(core: &mut EngineCore<B>, tok: &Tokenizer, cmd: Command) {
+
+impl App {
+    fn new(
+        commands: mpsc::SyncSender<Command>,
+        tokenizer: Arc<Tokenizer>,
+        progress: watch::Receiver<EngineMetrics>,
+    ) -> Result<Self> {
+        let tok = tokenizer.clone();
+        let intake = Intake::start(commands, move |prompt| {
+            tok.encode(prompt, false)
+                .map(|encoded| encoded.get_ids().to_vec())
+                .map_err(|_| StatusCode::BAD_REQUEST)
+        })?;
+        Ok(Self {
+            intake,
+            tokenizer,
+            progress,
+        })
+    }
+}
+
+#[derive(Serialize)]
+struct ServerMetrics {
+    #[serde(flatten)]
+    engine: EngineMetrics,
+    #[serde(flatten)]
+    intake: intake::Timings,
+}
+
+fn accept<B: ModelBackend>(core: &mut EngineCore<B>, metrics: &Metrics, cmd: Command) {
+    metrics.received(cmd.ready);
     if cmd.reply.is_closed() {
         return;
     }
-    let result = tok
-        .encode(cmd.input.prompt, false)
-        .map_err(|_| StatusCode::BAD_REQUEST)
-        .and_then(|encoded| {
-            core.enqueue(RequestSpec {
-                prompt: encoded.get_ids().to_vec(),
-                max_new_tokens: cmd.input.max_new_tokens,
-            })
-            .map(StreamRequest)
-            .map_err(|e| match e {
-                Error::Overloaded => StatusCode::TOO_MANY_REQUESTS,
-                Error::InvalidRequest | Error::OverCapacity => StatusCode::BAD_REQUEST,
-                _ => StatusCode::INTERNAL_SERVER_ERROR,
-            })
+    let result = core
+        .enqueue(cmd.spec)
+        .map(StreamRequest)
+        .map_err(|e| match e {
+            Error::Overloaded => StatusCode::TOO_MANY_REQUESTS,
+            Error::InvalidRequest | Error::OverCapacity => StatusCode::BAD_REQUEST,
+            _ => StatusCode::INTERNAL_SERVER_ERROR,
         });
     let _ = cmd.reply.send(result);
 }
 
 fn driver<B: ModelBackend>(
     mut core: EngineCore<B>,
-    tok: Arc<Tokenizer>,
+    metrics: Metrics,
     rx: mpsc::Receiver<Command>,
     progress: watch::Sender<EngineMetrics>,
     command_budget: usize,
 ) -> Result<()> {
     loop {
         for cmd in rx.try_iter().take(command_budget) {
-            accept(&mut core, &tok, cmd);
+            accept(&mut core, &metrics, cmd);
         }
         match core.dispatch() {
             Ok(Some(_)) => {
@@ -89,7 +111,7 @@ fn driver<B: ModelBackend>(
                 progress.send_replace(core.metrics());
                 core.drain_trace();
                 match rx.recv() {
-                    Ok(cmd) => accept(&mut core, &tok, cmd),
+                    Ok(cmd) => accept(&mut core, &metrics, cmd),
                     Err(_) => return Ok(()),
                 }
                 continue;
@@ -109,12 +131,7 @@ async fn generate(
     Json(input): Json<Generate>,
 ) -> Result<Response, StatusCode> {
     let (reply, rx) = oneshot::channel();
-    app.commands
-        .try_send(Command { input, reply })
-        .map_err(|e| match e {
-            mpsc::TrySendError::Full(_) => StatusCode::TOO_MANY_REQUESTS,
-            mpsc::TrySendError::Disconnected(_) => StatusCode::SERVICE_UNAVAILABLE,
-        })?;
+    app.intake.submit(input, reply)?;
     let request = rx.await.map_err(|_| StatusCode::SERVICE_UNAVAILABLE)??;
     let mut progress = app.progress;
     let stream = async_stream::stream! {
@@ -149,7 +166,12 @@ fn router(app: App) -> Router {
         .route("/generate", post(generate))
         .route(
             "/metrics",
-            get(async |State(app): State<App>| Json(*app.progress.borrow())),
+            get(async |State(app): State<App>| {
+                Json(ServerMetrics {
+                    engine: *app.progress.borrow(),
+                    intake: app.intake.metrics.snapshot(),
+                })
+            }),
         )
         .layer(DefaultBodyLimit::max(65536))
         .with_state(app)
@@ -181,13 +203,10 @@ async fn main() -> Result<()> {
     let (progress, metrics) = watch::channel(core.metrics());
     let listener =
         tokio::net::TcpListener::bind(args.get(1).map_or("127.0.0.1:8080", String::as_str)).await?;
+    let app = App::new(commands, tok, metrics)?;
     eprintln!("listening on {}", listener.local_addr()?);
-    let app = App {
-        commands,
-        tokenizer: tok.clone(),
-        progress: metrics,
-    };
-    let worker = thread::spawn(move || driver(core, tok, rx, progress, budget));
+    let timings = app.intake.metrics.clone();
+    let worker = thread::spawn(move || driver(core, timings, rx, progress, budget));
     let mut stopped = app.progress.clone();
     axum::serve(listener, router(app))
         .with_graceful_shutdown(async move { while stopped.changed().await.is_ok() {} })

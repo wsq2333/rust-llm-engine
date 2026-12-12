@@ -45,8 +45,12 @@ impl PrefixCache {
         let mut parent = None;
         for (page, &block) in tokens.chunks_exact(size).zip(blocks) {
             match self.child(parent, page) {
-                Some(existing) if existing != block => break, // Another miss published the canonical branch first.
-                Some(_) => (),
+                // Keep the request's private page, but index its suffix under
+                // the canonical branch published by the other cold miss.
+                Some(existing) => {
+                    parent = Some(existing);
+                    continue;
+                }
                 None => {
                     let children = match parent {
                         Some(id) => &mut self.nodes.get_mut(&id).unwrap().children,
@@ -67,19 +71,31 @@ impl PrefixCache {
             parent = Some(block);
         }
     }
-    pub fn evict(&mut self, pool: &mut BlockPool) -> Option<BlockId> {
-        let (&block, _) = self
+    pub fn evict(&mut self, pool: &mut BlockPool) -> Vec<BlockId> {
+        // Prefer LRU leaves. A private copy can leave a cache-only parent
+        // with live descendants, so leaf-only eviction can strand capacity.
+        let Some((&block, _)) = self
             .nodes
             .iter()
-            .filter(|(id, node)| node.children.is_empty() && pool.cache_only(**id))
-            .min_by_key(|(_, node)| node.used)?;
-        let node = self.nodes.remove(&block).unwrap();
-        let siblings = match node.parent {
+            .filter(|(id, _)| pool.cache_only(**id))
+            .min_by_key(|(_, node)| (!node.children.is_empty(), node.used))
+        else {
+            return Vec::new();
+        };
+        let siblings = match self.nodes[&block].parent {
             Some(id) => &mut self.nodes.get_mut(&id).unwrap().children,
             None => &mut self.roots,
         };
         siblings.retain(|_, id| *id != block);
-        pool.uncache(block);
-        Some(block)
+        let mut removed = vec![block];
+        let mut index = 0;
+        while index < removed.len() {
+            let id = removed[index];
+            let node = self.nodes.remove(&id).unwrap();
+            removed.extend(node.children.into_values());
+            pool.uncache(id);
+            index += 1;
+        }
+        removed
     }
 }

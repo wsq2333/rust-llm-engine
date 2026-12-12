@@ -70,7 +70,7 @@ impl PagedBackend {
         let layers = (0..cfg.num_hidden_layers)
             .map(|i| Layer::load(vb.pp(format!("layers.{i}")), slots, cfg.rms_norm_eps))
             .collect::<Result<_>>()?;
-        Ok(Self {
+        let backend = Self {
             embedding: embedding(cfg.vocab_size, 576, vb.pp("embed_tokens"))?,
             layers,
             norm: rms_norm(576, cfg.rms_norm_eps, vb.pp("norm"))?,
@@ -80,7 +80,9 @@ impl PagedBackend {
             page_size,
             page_count,
             completion: None,
-        })
+        };
+        model::finish_loading(&backend.device)?;
+        Ok(backend)
     }
     fn forward(&self, plan: &BatchPlan) -> Result<BatchCompletion> {
         let mut inputs = Vec::new();
