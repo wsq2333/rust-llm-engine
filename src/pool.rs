@@ -1,9 +1,10 @@
 use crate::BlockId;
 
-// M1 pages have at most one request owner and one in-flight batch owner.
+// Each physical page has independent request, cache and in-flight ownership.
 #[derive(Default)]
 struct Page {
-    request: bool,
+    requests: usize,
+    cached: bool,
     batch: bool,
 }
 pub(crate) struct BlockPool {
@@ -22,17 +23,40 @@ impl BlockPool {
     }
     pub fn acquire(&mut self) -> Option<BlockId> {
         let id = self.free.pop()?;
-        self.pages[id.0].request = true;
+        self.pages[id.0].requests = 1;
         Some(id)
+    }
+    pub fn share(&mut self, id: BlockId) {
+        debug_assert!(self.pages[id.0].cached);
+        self.pages[id.0].requests += 1;
+    }
+    pub fn cache(&mut self, id: BlockId) {
+        debug_assert!(self.pages[id.0].requests > 0);
+        self.pages[id.0].cached = true;
+    }
+    pub fn cache_only(&self, id: BlockId) -> bool {
+        let p = &self.pages[id.0];
+        p.cached && p.requests == 0 && !p.batch
+    }
+    pub fn cache_only_count(&self) -> usize {
+        self.pages
+            .iter()
+            .filter(|p| p.cached && p.requests == 0 && !p.batch)
+            .count()
+    }
+    pub fn uncache(&mut self, id: BlockId) {
+        debug_assert!(self.cache_only(id));
+        self.pages[id.0].cached = false;
+        self.recycle(id);
     }
     pub fn pin(&mut self, id: BlockId) {
         let page = &mut self.pages[id.0];
-        debug_assert!(page.request && !page.batch);
+        debug_assert!(page.requests > 0 && !page.batch);
         page.batch = true;
     }
     pub fn release_request(&mut self, id: BlockId) -> bool {
-        debug_assert!(self.pages[id.0].request);
-        self.pages[id.0].request = false;
+        debug_assert!(self.pages[id.0].requests > 0);
+        self.pages[id.0].requests -= 1;
         self.recycle(id)
     }
     pub fn unpin(&mut self, id: BlockId) -> bool {
@@ -42,7 +66,7 @@ impl BlockPool {
     }
     fn recycle(&mut self, id: BlockId) -> bool {
         let page = &self.pages[id.0];
-        if !page.request && !page.batch {
+        if page.requests == 0 && !page.cached && !page.batch {
             self.free.push(id);
             true
         } else {

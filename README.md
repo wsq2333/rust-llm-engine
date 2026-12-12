@@ -1,8 +1,8 @@
 # rust-llm-engine
 
-A single-GPU inference engine under design in Rust. The goal is to let concurrent callers stream tokens from one decoder-only language model, share the KV cache for common prompt prefixes, and cancel a request while other requests continue decoding.
+A single-process Rust engine for streaming greedy generation from SmolLM2-135M. On Apple Silicon, it batches prefill and decode on one Metal GPU and shares complete KV pages across requests with common prompt prefixes.
 
-**Project status.** M1 provides a deterministic CPU simulator. The library schedules batches, streams scripted tokens, and tracks KV page ownership through cancellation and backend completion. M2 adds single-request greedy generation with contiguous KV and a local SmolLM2 checkpoint.
+The crate exposes an embedded library, a deterministic CPU replay, a contiguous-KV reference CLI, and an HTTP streaming server. [Milestone verification](docs/designs/2026-12-12-m2-m4-implementation.md#m2-verification)
 
 ## Run the simulator
 
@@ -58,7 +58,7 @@ flowchart TD
 
 ### Embedded and standalone entry points
 
-M1 uses one Cargo package. Embedded callers drive `EngineCore` through `src/lib.rs`, and the replay CLI in `src/main.rs` uses the same library. When HTTP serving arrives in M4, add `src/bin/server.rs` to drive the engine and stream responses, and move the replay entry point to `src/bin/replay.rs`. Both binaries can live in the same package.
+Embedded callers drive `EngineCore` through `src/lib.rs`. The replay, generation, and HTTP server binaries under `src/bin/` use that library in the same Cargo package. The HTTP server owns its engine driver thread and streams responses to clients.
 
 Consider a Cargo workspace when a component needs an independent deployment lifecycle or a separate build dependency set, such as a GPU worker whose runtime dependencies should be isolated from embedded callers. [Workspace split criteria](docs/designs/2026-12-12-single-process-mode.md#cargo-packaging-and-entry-points)
 
@@ -106,3 +106,27 @@ MODEL_DIR="$MODEL_DIR" cargo +stable test --locked --features metal --test paged
 ```
 
 To capture the mixed batch, also set `MTL_CAPTURE_ENABLED=1` and `METAL_TRACE_PATH` to a new absolute path ending in `.gputrace`.
+
+## Serve streaming requests
+
+Start the single-process server on Apple Silicon with the same model snapshot. The default address is `127.0.0.1:8080`. Send a prompt and a positive generation limit to receive server-sent events containing token IDs and incremental text, followed by the termination reason.
+
+```sh
+cargo +stable run --locked --features server --bin server -- "$MODEL_DIR"
+```
+
+```sh
+curl -N http://127.0.0.1:8080/generate \
+  -H 'Content-Type: application/json' \
+  -d '{"prompt":"The capital of France is","max_new_tokens":8}'
+```
+
+Disconnecting cancels the request. HTTP 429 indicates a full queue. `GET /metrics` reports prefix hits, computed prefill positions, queue time, batch size, evictions, cancellations, and physical page usage. Each server instance owns its prefix cache. Embedded callers can opt in using `with_prefix_cache()` on a paged engine.
+
+Run the full Rust suite on a Metal-capable machine and the real-model HTTP checks against loopback with these commands.
+
+```sh
+MODEL_DIR="$MODEL_DIR" cargo +stable test --locked --features server -- --include-ignored --test-threads=1
+cargo +stable build --locked --features server --bin server
+python3 tests/serving.py target/debug/server "$MODEL_DIR"
+```

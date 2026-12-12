@@ -79,3 +79,71 @@ fn mixed_paged_matches_reference() -> Result<()> {
     assert_eq!((core.free_pages(), core.committed_pages()), (32, 0));
     Ok(())
 }
+
+#[test]
+#[ignore = "requires Metal and MODEL_DIR"]
+fn shared_gpu_pages_survive_cancellation_and_eviction() -> Result<()> {
+    let dir = PathBuf::from(env::var("MODEL_DIR")?);
+    let model = PagedBackend::load(&dir, Device::new_metal(0)?, 2, 9)?;
+    let cfg = EngineConfig {
+        context_limit: 32,
+        token_budget: 8,
+        running_limit: 2,
+        waiting_limit: 4,
+        output_capacity: 8,
+        page_size: 2,
+        page_count: 9,
+    };
+    let mut core = EngineCore::new(cfg, model)?.with_prefix_cache()?;
+    let seed = core.enqueue(RequestSpec {
+        prompt: vec![30; 16],
+        max_new_tokens: 1,
+    })?;
+    while seed.terminal().is_none() {
+        core.dispatch()?;
+        core.complete(core.completion().unwrap())?;
+    }
+    assert_eq!(core.metrics().cache_only_pages, 8);
+    let prompt = vec![504, 3575, 282, 4649, 314];
+    let a = core.enqueue(RequestSpec {
+        prompt: prompt.clone(),
+        max_new_tokens: 4,
+    })?;
+    let b = core.enqueue(RequestSpec {
+        prompt: vec![6403, 1980],
+        max_new_tokens: 1,
+    })?;
+    let c = core.enqueue(RequestSpec {
+        prompt,
+        max_new_tokens: 2,
+    })?;
+    core.dispatch()?;
+    core.complete(core.completion().unwrap())?;
+    assert!(b.terminal().is_some());
+    let old_evictions = core.metrics().evictions;
+    core.dispatch()?;
+    let batch = core.in_flight().unwrap();
+    assert_eq!(batch.items[1].request, c.id);
+    assert_eq!(batch.items[1].positions, 4..5);
+    assert_eq!(batch.items[0].blocks[..2], batch.items[1].blocks[..2]);
+    assert!(old_evictions < core.metrics().evictions);
+    let held = core.free_pages();
+    c.cancel();
+    core.apply_cancellations();
+    assert_eq!(core.free_pages(), held);
+    core.complete(core.completion().unwrap())?;
+    assert_eq!(core.free_pages(), held + 1);
+    while a.terminal().is_none() {
+        core.dispatch()?;
+        core.complete(core.completion().unwrap())?;
+    }
+    assert_eq!(
+        std::iter::from_fn(|| a.pop_token()).collect::<Vec<_>>(),
+        [260, 3575, 282, 260]
+    );
+    assert_eq!(c.pop_token(), None);
+    assert_eq!(c.terminal(), Some(Terminal::Cancelled));
+    assert_eq!(core.metrics().active_pages, 0);
+    assert_eq!(core.committed_pages(), 0);
+    Ok(())
+}

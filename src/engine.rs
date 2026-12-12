@@ -1,5 +1,6 @@
+use crate::prefix::PrefixCache;
 use crate::{pool::BlockPool, scheduler, *};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// Event-driven owner of request and KV state. The driver calls a step only when
 /// input or backend events arrive. Handles may be consumed from other threads.
@@ -7,6 +8,8 @@ pub struct EngineCore<B = SimBackend> {
     config: EngineConfig,
     pool: BlockPool,
     backend: B,
+    cache: Option<PrefixCache>,
+    metrics: EngineMetrics,
     requests: BTreeMap<RequestId, Request>,
     waiting: VecDeque<RequestId>,
     next_request: u64,
@@ -52,6 +55,8 @@ impl<B: ModelBackend> EngineCore<B> {
         Ok(Self {
             pool: BlockPool::new(config.page_count),
             config,
+            cache: None,
+            metrics: EngineMetrics::default(),
             backend,
             requests: BTreeMap::new(),
             waiting: VecDeque::new(),
@@ -65,6 +70,27 @@ impl<B: ModelBackend> EngineCore<B> {
         })
     }
 
+    /// Enable complete-page reuse for this engine's fixed model and tokenizer.
+    pub fn with_prefix_cache(mut self) -> Result<Self, Error> {
+        if !self.backend.supports_prefix_reuse()
+            || !self.requests.is_empty()
+            || self.cache.is_some()
+        {
+            return Err(Error::InvalidConfig);
+        }
+        self.cache = Some(PrefixCache::default());
+        Ok(self)
+    }
+    pub fn metrics(&self) -> EngineMetrics {
+        let cache_only_pages = self.pool.cache_only_count();
+        EngineMetrics {
+            free_pages: self.free_pages(),
+            cache_only_pages,
+            active_pages: self.config.page_count - self.free_pages() - cache_only_pages,
+            committed_pages: self.committed,
+            ..self.metrics
+        }
+    }
     pub fn enqueue(&mut self, spec: RequestSpec) -> Result<RequestHandle, Error> {
         let length = spec
             .prompt
@@ -101,6 +127,7 @@ impl<B: ModelBackend> EngineCore<B> {
                 generated: Vec::new(),
                 blocks: Vec::new(),
                 commitment: 0,
+                submitted: std::time::Instant::now(),
             },
         );
         self.waiting.push_back(id);
@@ -139,6 +166,11 @@ impl<B: ModelBackend> EngineCore<B> {
         }
     }
     fn finish(&mut self, id: RequestId, reason: Terminal) {
+        match reason {
+            Terminal::Cancelled => self.metrics.cancellations += 1,
+            Terminal::SlowConsumer => self.metrics.slow_consumers += 1,
+            _ => (),
+        }
         let r = self.requests.remove(&id).expect("live request");
         self.waiting.retain(|queued| *queued != id);
         self.committed -= r.commitment;
@@ -171,6 +203,16 @@ impl<B: ModelBackend> EngineCore<B> {
             self.waiting.pop_front();
             self.committed += pages;
             r.commitment = pages;
+            self.metrics.admitted += 1;
+            self.metrics.queue_micros += r.submitted.elapsed().as_micros() as u64;
+            if let Some(cache) = &mut self.cache {
+                r.blocks = cache.acquire(&r.spec.prompt, self.config.page_size, &mut self.pool);
+                r.confirmed = r.blocks.len() * self.config.page_size;
+                self.metrics.prefix_hit_tokens += r.confirmed as u64;
+                if r.confirmed > 0 {
+                    self.trace.push(TraceEvent::PrefixHit(id, r.confirmed));
+                }
+            }
             self.trace.push(TraceEvent::Admit(id, pages));
         }
     }
@@ -186,6 +228,12 @@ impl<B: ModelBackend> EngineCore<B> {
             while r.blocks.len() < item.positions.end.div_ceil(size) {
                 if fault == Some(acquired.len()) {
                     return Err(Error::ReservationFailed);
+                }
+                if self.pool.free_count() == 0
+                    && let Some(block) = self.cache.as_mut().and_then(|c| c.evict(&mut self.pool))
+                {
+                    self.metrics.evictions += 1;
+                    self.trace.push(TraceEvent::Evict(block));
                 }
                 let block = self.pool.acquire().ok_or(Error::ReservationFailed)?;
                 r.blocks.push(block);
@@ -235,10 +283,8 @@ impl<B: ModelBackend> EngineCore<B> {
             return result.map(|()| None);
         }
         // The core is the sole pool owner throughout reservation and dispatch.
-        for item in &plan.items {
-            for &block in &item.blocks {
-                self.pool.pin(block);
-            }
+        for block in distinct_blocks(&plan) {
+            self.pool.pin(block);
         }
         self.next_batch = self.next_batch.checked_add(1).expect("batch ID exhausted");
         self.trace.push(TraceEvent::Dispatch(plan.clone()));
@@ -254,10 +300,10 @@ impl<B: ModelBackend> EngineCore<B> {
             if !self.requests.contains_key(&item.request) {
                 self.backend.forget(item.request);
             }
-            for &block in &item.blocks {
-                if self.pool.unpin(block) {
-                    self.trace.push(TraceEvent::Free(block));
-                }
+        }
+        for block in distinct_blocks(plan) {
+            if self.pool.unpin(block) {
+                self.trace.push(TraceEvent::Free(block));
             }
         }
         self.backend.release();
@@ -285,13 +331,30 @@ impl<B: ModelBackend> EngineCore<B> {
         }
         self.apply_cancellations();
         let plan = self.flight.take().unwrap();
+        self.metrics.batches += 1;
+        self.metrics.last_batch_size = plan.items.len();
         self.trace.push(TraceEvent::Complete(plan.id));
         self.unpin(&plan);
         for item in &plan.items {
+            if item.phase == Phase::Prefill {
+                self.metrics.computed_prefill_tokens += item.positions.len() as u64;
+            }
             let Some(r) = self.requests.get_mut(&item.request) else {
                 continue;
             };
             r.confirmed = item.positions.end;
+            if item.phase == Phase::Prefill
+                && item.positions.start / self.config.page_size
+                    < r.confirmed / self.config.page_size
+                && let Some(cache) = &mut self.cache
+            {
+                cache.publish(
+                    &r.spec.prompt[..r.confirmed],
+                    &r.blocks,
+                    self.config.page_size,
+                    &mut self.pool,
+                );
+            }
             if let Some(&token) = completion.samples.get(&item.request) {
                 let mut output = r.handle.output.lock().unwrap();
                 let reason = if output.cancel {
@@ -342,4 +405,11 @@ impl<B: ModelBackend> EngineCore<B> {
         self.uncertain = false;
         Ok(())
     }
+}
+
+fn distinct_blocks(plan: &BatchPlan) -> BTreeSet<BlockId> {
+    plan.items
+        .iter()
+        .flat_map(|i| i.blocks.iter().copied())
+        .collect()
 }

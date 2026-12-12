@@ -1,6 +1,6 @@
 # Single-process engine design
 
-**Status** M1 approved and implemented, M2–M4 proposed · **Date** 2026-12-12 · **Design baseline** main at `3093438` · **Reading time** About seven minutes
+**Status** M1–M4 implemented and verified · **Date** 2026-12-12 · **Design baseline** main at `3093438` · **Reading time** About seven minutes
 
 The [proposed project architecture](../../README.md#planned-architecture) shows the deployment boundaries. The [high-level design](2026-12-12-single-gpu-engine.en.md) describes the four milestones. The [M1 implementation tasks](2026-12-12-m1-scheduling-simulator.md#implementation-tasks-in-dependency-order) build the first executable version of the loop described here.
 
@@ -17,7 +17,7 @@ M1 proves scheduling and ownership using token IDs and scripted completions on a
 | Stage | Package layout | Who drives the engine |
 | --- | --- | --- |
 | M1 embedded use and replay | One Cargo package with the library in `src/lib.rs` and the `replay` binary in `src/main.rs`. | The embedding application or replay driver submits commands and advances the engine loop. |
-| M4 standalone HTTP serving | Add `src/bin/server.rs` to the package and move the replay entry point to `src/bin/replay.rs` at that time. Preserve the `replay` binary name. | The server owns startup, shutdown, and the event loop. Its HTTP layer translates submissions, disconnects, and output events into library calls and streamed responses. |
+| M4 standalone HTTP serving | The package provides `src/bin/server.rs` and `src/bin/replay.rs`. The replay binary retains its original name. | The server owns startup, shutdown, and the event loop. Its HTTP layer translates submissions, disconnects, and output events into library calls and streamed responses. |
 
 Both entry points use the library’s scheduling, cancellation, and KV ownership rules. Multiple binaries can share one package for as long as their deployment and build requirements fit.
 
@@ -67,4 +67,4 @@ These are proposed types and fields. Page IDs identify metadata on the CPU. The 
 
 ## Review and verification
 
-The [four-iteration A/B/C replay and M1 verification](2026-12-12-m1-scheduling-simulator.md#worked-acceptance-scenario) cover slot reuse, mixed prefill/decode, cancellation during execution, and final reclamation. For M2–M4 the [planned milestone acceptance criteria](2026-12-12-single-gpu-engine.en.md#milestones-and-acceptance-evidence) add model output comparisons, device traces, and cache accounting.
+The [four-iteration A/B/C replay and M1 verification](2026-12-12-m1-scheduling-simulator.md#worked-acceptance-scenario) cover slot reuse, mixed prefill/decode, cancellation during execution, and final reclamation. The [M2–M4 verification results](2026-12-12-m2-m4-implementation.md#m2-verification) cover reference token IDs, a Metal device capture, cache ownership and streaming socket behavior.

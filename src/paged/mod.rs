@@ -157,6 +157,9 @@ impl PagedBackend {
     }
 }
 impl ModelBackend for PagedBackend {
+    fn supports_prefix_reuse(&self) -> bool {
+        true
+    }
     fn eos(&self) -> u32 {
         0
     }

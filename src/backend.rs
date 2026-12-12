@@ -35,6 +35,9 @@ impl SimBackend {
 }
 
 pub trait ModelBackend {
+    fn supports_prefix_reuse(&self) -> bool {
+        false
+    }
     fn eos(&self) -> u32;
     fn validate_request(&self, _spec: &crate::RequestSpec) -> Result<(), Error> {
         Ok(())
@@ -52,6 +55,9 @@ pub trait ModelBackend {
 }
 
 impl ModelBackend for SimBackend {
+    fn supports_prefix_reuse(&self) -> bool {
+        true
+    }
     fn eos(&self) -> u32 {
         self.eos
     }

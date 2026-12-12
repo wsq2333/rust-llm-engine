@@ -1,6 +1,6 @@
 # M2–M4 implementation and acceptance
 
-**Status** Approved for M2–M4 implementation on 2026-12-12 · **Date** 2026-12-12 · **Baseline** main at `c22c0a6` · **Reading time** Four minutes
+**Status** M2–M4 approved and verified on 2026-12-12 · **Date** 2026-12-12 · **Baseline** main at `c22c0a6` · **Reading time** Four minutes
 
 Build on the [single-process design](2026-12-12-single-process-mode.md). Deliver exactly one implementation commit per milestone in dependency order. Include each milestone’s tests, usage, and measured acceptance evidence in its commit. Keep the existing Cargo package, embedding API for the simulator, and replay command usable at every commit.
 
@@ -32,7 +32,7 @@ Verify identical cold and warm output with strictly fewer computed prefill posit
 2. Commit M3 after mixed-batch parity and device paging evidence pass.
 3. Commit M4 after cache ownership and end-to-end HTTP checks pass.
 
-Approval covers the three commits above. Exact timings and device traces will be recorded when measured.
+Approval covers all three commits. Measurements below were taken on the local M5.
 
 ### M2 verification
 
@@ -41,3 +41,9 @@ The Metal backend matched all 30 generated IDs across four independent Transform
 ### M3 verification
 
 On the same M5, the GPU operator read physical pages 3 and 0 and returned the expected causal means of 1, 2 and 4. Four mixed-length requests matched all 30 M2 reference IDs and returned all 32 pool pages. Batch 2 packed one decode row and three prefill rows from two requests. Its Metal capture recorded 30 labeled KV scatter encoders and 30 paged attention encoders in the unsorted device capture, one pair per model layer. The attention kernel reads each history position through the row's block table. [Kernel](../../src/paged/attention.metal) · [Reproduction test](../../tests/paged.rs)
+
+### M4 verification
+
+The real-model HTTP test computed 13 prompt positions cold and 5 warm, reused 8 positions, and returned identical token IDs. Of 40 concurrent long requests, 33 were accepted and 7 received HTTP 429. Disconnecting the accepted clients cancelled 33 requests and returned active pages and commitments to zero. A separate socket test stalled a large output stream while a healthy stream reached its length limit.
+
+The GPU A/B/C test filled the cache, shared two physical pages, and forced an eviction while C joined A. Cancelling C retained the batch pins until completion. A produced the four expected M2 tokens. The complete Rust suite passed 18 tests with the Metal tests explicitly enabled. [GPU scenarios](../../tests/paged.rs) · [Socket acceptance test](../../tests/serving.py)

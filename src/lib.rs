@@ -6,6 +6,7 @@ pub mod model;
 #[cfg(all(feature = "metal", target_os = "macos"))]
 pub mod paged;
 mod pool;
+mod prefix;
 pub mod replay;
 mod scheduler;
 
@@ -22,7 +23,7 @@ use std::{
 pub struct RequestId(pub u64);
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct BatchId(pub u64);
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct BlockId(pub usize);
 
 #[derive(Clone, Debug)]
@@ -80,7 +81,21 @@ pub struct RequestHandle {
     pub id: RequestId,
     output: Arc<Mutex<Output>>,
 }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OutputEvent {
+    Token(u32),
+    End(Terminal),
+}
 impl RequestHandle {
+    /// Return the next buffered token before reporting a terminal reason.
+    pub fn next_event(&self) -> Option<OutputEvent> {
+        let mut out = self.output.lock().unwrap();
+        if let Some(token) = out.tokens.pop_front() {
+            Some(OutputEvent::Token(token))
+        } else {
+            out.terminal.map(OutputEvent::End)
+        }
+    }
     pub fn cancel(&self) {
         self.output.lock().unwrap().cancel = true;
     }
@@ -99,6 +114,7 @@ struct Request {
     generated: Vec<u32>,
     blocks: Vec<BlockId>,
     commitment: usize,
+    submitted: std::time::Instant,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -122,6 +138,8 @@ pub struct BatchPlan {
 pub enum TraceEvent {
     Submit(RequestId),
     Admit(RequestId, usize),
+    PrefixHit(RequestId, usize),
+    Evict(BlockId),
     Acquire(RequestId, BlockId),
     Dispatch(BatchPlan),
     Complete(BatchId),
@@ -139,3 +157,22 @@ impl std::fmt::Display for Error {
     }
 }
 impl std::error::Error for Error {}
+
+/// Cumulative successful work and a snapshot of unique physical page usage.
+#[derive(Clone, Copy, Default, Debug)]
+#[cfg_attr(feature = "server", derive(serde::Serialize))]
+pub struct EngineMetrics {
+    pub admitted: u64,
+    pub queue_micros: u64,
+    pub batches: u64,
+    pub last_batch_size: usize,
+    pub prefix_hit_tokens: u64,
+    pub computed_prefill_tokens: u64,
+    pub evictions: u64,
+    pub cancellations: u64,
+    pub slow_consumers: u64,
+    pub free_pages: usize,
+    pub cache_only_pages: usize,
+    pub active_pages: usize,
+    pub committed_pages: usize,
+}
