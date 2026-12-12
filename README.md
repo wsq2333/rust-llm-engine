@@ -2,7 +2,7 @@
 
 A single-GPU inference engine under design in Rust. The goal is to let concurrent callers stream tokens from one decoder-only language model, share the KV cache for common prompt prefixes, and cancel a request while other requests continue decoding.
 
-**Project status.** M1 provides a deterministic CPU simulator. The library schedules batches, streams scripted tokens, and tracks KV page ownership through cancellation and backend completion. Real model execution starts in M2.
+**Project status.** M1 provides a deterministic CPU simulator. The library schedules batches, streams scripted tokens, and tracks KV page ownership through cancellation and backend completion. M2 adds single-request greedy generation with contiguous KV and a local SmolLM2 checkpoint.
 
 ## Run the simulator
 
@@ -85,3 +85,14 @@ The API server would own client connections and streaming. EngineCore would own 
 | M4 | Reuse complete prompt pages through a radix tree and expose HTTP streaming from the engine process. |
 
 The design explains how a request enters a batch, when its pages become reusable, and what evidence each milestone requires. [English high-level design](docs/designs/2026-12-12-single-gpu-engine.en.md) · [Chinese version](docs/designs/2026-12-12-single-gpu-engine.md)
+
+## Generate with the contiguous model backend
+
+Use a local snapshot of `HuggingFaceTB/SmolLM2-135M` at revision `93efa2f097d58c2a74874c7e644dbc9b0cee75a2`. The generator reads `config.json`, `tokenizer.json`, and `model.safetensors` from that directory. On Apple Silicon, enable Metal to run FP32 greedy generation on the GPU. The `model` feature alone selects the CPU.
+
+```sh
+cargo +stable run --locked --features metal --bin generate -- "$MODEL_DIR" "The capital of France is" 8
+MODEL_DIR="$MODEL_DIR" cargo +stable test --locked --features metal --test model -- --ignored --nocapture
+```
+
+The reference test uses token IDs generated independently with PyTorch and Transformers. [Pinned model snapshot](https://huggingface.co/HuggingFaceTB/SmolLM2-135M/tree/93efa2f097d58c2a74874c7e644dbc9b0cee75a2) · [Fixture generator](tests/fixtures/reference.py)

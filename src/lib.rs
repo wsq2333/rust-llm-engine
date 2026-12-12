@@ -1,11 +1,13 @@
 //! A manually stepped single-process inference simulator.
 mod backend;
 mod engine;
+#[cfg(feature = "model")]
+pub mod model;
 mod pool;
 pub mod replay;
 mod scheduler;
 
-pub use backend::{BatchCompletion, SimBackend};
+pub use backend::{BatchCompletion, ModelBackend, SimBackend};
 pub use engine::EngineCore;
 
 use std::{
@@ -40,6 +42,7 @@ pub enum Error {
     Overloaded,
     ReservationFailed,
     DispatchRejected,
+    DeviceFailure(String),
     SynchronizationRequired,
     InvalidCompletion,
 }
@@ -127,3 +130,10 @@ pub enum TraceEvent {
     Unknown(BatchId),
     Synchronized(BatchId),
 }
+
+impl std::fmt::Display for Error {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{self:?}")
+    }
+}
+impl std::error::Error for Error {}

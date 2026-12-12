@@ -3,10 +3,10 @@ use std::collections::BTreeMap;
 
 /// Event-driven owner of request and KV state. The driver calls a step only when
 /// input or backend events arrive. Handles may be consumed from other threads.
-pub struct EngineCore {
+pub struct EngineCore<B = SimBackend> {
     config: EngineConfig,
     pool: BlockPool,
-    backend: SimBackend,
+    backend: B,
     requests: BTreeMap<RequestId, Request>,
     waiting: VecDeque<RequestId>,
     next_request: u64,
@@ -18,8 +18,22 @@ pub struct EngineCore {
     trace: Vec<TraceEvent>,
 }
 
-impl EngineCore {
-    pub fn new(config: EngineConfig, backend: SimBackend) -> Result<Self, Error> {
+impl EngineCore<SimBackend> {
+    pub fn submit(&mut self, spec: RequestSpec, script: Vec<u32>) -> Result<RequestHandle, Error> {
+        let handle = self.enqueue(spec)?;
+        self.backend.script(handle.id, script);
+        Ok(handle)
+    }
+    pub fn reject_next_dispatch(&mut self) {
+        self.backend.reject_next_dispatch();
+    }
+    pub fn synchronize(&mut self) {
+        self.try_synchronize().expect("simulator synchronization");
+    }
+}
+
+impl<B: ModelBackend> EngineCore<B> {
+    pub fn new(config: EngineConfig, backend: B) -> Result<Self, Error> {
         if [
             config.context_limit,
             config.token_budget,
@@ -34,6 +48,7 @@ impl EngineCore {
         {
             return Err(Error::InvalidConfig);
         }
+        backend.validate_config(&config)?;
         Ok(Self {
             pool: BlockPool::new(config.page_count),
             config,
@@ -50,7 +65,7 @@ impl EngineCore {
         })
     }
 
-    pub fn submit(&mut self, spec: RequestSpec, script: Vec<u32>) -> Result<RequestHandle, Error> {
+    pub fn enqueue(&mut self, spec: RequestSpec) -> Result<RequestHandle, Error> {
         let length = spec
             .prompt
             .len()
@@ -63,6 +78,7 @@ impl EngineCore {
         if length.div_ceil(self.config.page_size) > self.config.page_count {
             return Err(Error::OverCapacity);
         }
+        self.backend.validate_request(&spec)?;
         self.apply_cancellations();
         if self.waiting.len() >= self.config.waiting_limit {
             return Err(Error::Overloaded);
@@ -87,7 +103,6 @@ impl EngineCore {
                 commitment: 0,
             },
         );
-        self.backend.script(id, script);
         self.waiting.push_back(id);
         self.trace.push(TraceEvent::Submit(id));
         Ok(handle)
@@ -106,9 +121,6 @@ impl EngineCore {
     }
     pub fn completion(&self) -> Option<BatchCompletion> {
         self.backend.completion()
-    }
-    pub fn reject_next_dispatch(&mut self) {
-        self.backend.reject_next_dispatch();
     }
     /// Fail before allocation N+1 in the next reservation attempt (zero fails immediately).
     pub fn fail_reservation_after(&mut self, allocations: usize) {
@@ -130,7 +142,13 @@ impl EngineCore {
         let r = self.requests.remove(&id).expect("live request");
         self.waiting.retain(|queued| *queued != id);
         self.committed -= r.commitment;
-        self.backend.forget(id);
+        if !self
+            .flight
+            .as_ref()
+            .is_some_and(|batch| batch.items.iter().any(|item| item.request == id))
+        {
+            self.backend.forget(id);
+        }
         r.handle.output.lock().unwrap().terminal = Some(reason);
         self.trace.push(TraceEvent::End(id, reason));
         for block in r.blocks {
@@ -204,7 +222,9 @@ impl EngineCore {
         let result = self
             .reserve(&mut plan.items, &mut acquired)
             .and_then(|()| self.backend.submit(&plan));
-        if let Err(error) = result {
+        if let Err(error) = &result
+            && !matches!(error, Error::DeviceFailure(_))
+        {
             for (request, block) in acquired.into_iter().rev() {
                 let last = self.requests.get_mut(&request).unwrap().blocks.pop();
                 assert_eq!(last, Some(block));
@@ -212,7 +232,7 @@ impl EngineCore {
                 self.trace.push(TraceEvent::Free(block));
             }
             self.trace.push(TraceEvent::Rollback);
-            return Err(error);
+            return result.map(|()| None);
         }
         // The core is the sole pool owner throughout reservation and dispatch.
         for item in &plan.items {
@@ -223,10 +243,17 @@ impl EngineCore {
         self.next_batch = self.next_batch.checked_add(1).expect("batch ID exhausted");
         self.trace.push(TraceEvent::Dispatch(plan.clone()));
         self.flight = Some(plan);
+        if let Err(error) = result {
+            self.report_unknown(id);
+            return Err(error);
+        }
         Ok(Some(id))
     }
     fn unpin(&mut self, plan: &BatchPlan) {
         for item in &plan.items {
+            if !self.requests.contains_key(&item.request) {
+                self.backend.forget(item.request);
+            }
             for &block in &item.blocks {
                 if self.pool.unpin(block) {
                     self.trace.push(TraceEvent::Free(block));
@@ -259,6 +286,7 @@ impl EngineCore {
         self.apply_cancellations();
         let plan = self.flight.take().unwrap();
         self.trace.push(TraceEvent::Complete(plan.id));
+        self.unpin(&plan);
         for item in &plan.items {
             let Some(r) = self.requests.get_mut(&item.request) else {
                 continue;
@@ -274,7 +302,7 @@ impl EngineCore {
                     output.tokens.push_back(token);
                     r.generated.push(token);
                     self.trace.push(TraceEvent::Token(item.request, token));
-                    if token == self.backend.eos {
+                    if token == self.backend.eos() {
                         Some(Terminal::Eos)
                     } else if r.generated.len() == r.spec.max_new_tokens {
                         Some(Terminal::Length)
@@ -288,7 +316,6 @@ impl EngineCore {
                 }
             }
         }
-        self.unpin(&plan);
         Ok(true)
     }
     pub fn report_unknown(&mut self, id: BatchId) {
@@ -297,20 +324,22 @@ impl EngineCore {
             self.trace.push(TraceEvent::Unknown(id));
         }
     }
-    /// Simulator event confirming the backend stopped accessing all held pages.
-    pub fn synchronize(&mut self) {
+    /// Release held pages only after the backend confirms the device has stopped.
+    pub fn try_synchronize(&mut self) -> Result<(), Error> {
         if !self.uncertain {
-            return;
+            return Ok(());
         }
         self.apply_cancellations();
+        self.backend.synchronize_device()?;
         let plan = self.flight.take().unwrap();
         self.trace.push(TraceEvent::Synchronized(plan.id));
+        self.unpin(&plan);
         for item in &plan.items {
             if self.requests.contains_key(&item.request) {
                 self.finish(item.request, Terminal::BackendFailure);
             }
         }
-        self.unpin(&plan);
         self.uncertain = false;
+        Ok(())
     }
 }

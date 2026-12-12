@@ -23,16 +23,45 @@ impl SimBackend {
             reject: false,
         }
     }
+    pub fn completion(&self) -> Option<BatchCompletion> {
+        self.held.clone()
+    }
     pub fn reject_next_dispatch(&mut self) {
         self.reject = true;
     }
     pub(crate) fn script(&mut self, id: RequestId, tokens: Vec<u32>) {
         self.scripts.insert(id, tokens.into());
     }
-    pub(crate) fn forget(&mut self, id: RequestId) {
+}
+
+pub trait ModelBackend {
+    fn eos(&self) -> u32;
+    fn validate_request(&self, _spec: &crate::RequestSpec) -> Result<(), Error> {
+        Ok(())
+    }
+    fn validate_config(&self, _config: &crate::EngineConfig) -> Result<(), Error> {
+        Ok(())
+    }
+    fn forget(&mut self, id: RequestId);
+    /// DispatchRejected guarantees that execution never started. A device error
+    /// holds the plan and all of its pages until synchronize_device succeeds.
+    fn submit(&mut self, plan: &BatchPlan) -> Result<(), Error>;
+    fn completion(&self) -> Option<BatchCompletion>;
+    fn release(&mut self);
+    fn synchronize_device(&self) -> Result<(), Error>;
+}
+
+impl ModelBackend for SimBackend {
+    fn eos(&self) -> u32 {
+        self.eos
+    }
+    fn synchronize_device(&self) -> Result<(), Error> {
+        Ok(())
+    }
+    fn forget(&mut self, id: RequestId) {
         self.scripts.remove(&id);
     }
-    pub(crate) fn submit(&mut self, plan: &BatchPlan) -> Result<(), Error> {
+    fn submit(&mut self, plan: &BatchPlan) -> Result<(), Error> {
         if std::mem::take(&mut self.reject) {
             return Err(Error::DispatchRejected);
         }
@@ -42,8 +71,7 @@ impl SimBackend {
             let token = self
                 .scripts
                 .get_mut(&item.request)
-                .unwrap()
-                .pop_front()
+                .and_then(VecDeque::pop_front)
                 .unwrap_or(self.eos);
             samples.insert(item.request, token);
         }
@@ -53,10 +81,10 @@ impl SimBackend {
         });
         Ok(())
     }
-    pub fn completion(&self) -> Option<BatchCompletion> {
+    fn completion(&self) -> Option<BatchCompletion> {
         self.held.clone()
     }
-    pub(crate) fn release(&mut self) {
+    fn release(&mut self) {
         self.held = None;
     }
 }
