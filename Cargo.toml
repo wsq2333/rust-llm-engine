@@ -10,7 +10,7 @@ path = "src/main.rs"
 
 [features]
 model = ["dep:candle-core", "dep:candle-nn", "dep:candle-transformers", "dep:tokenizers", "dep:serde_json", "dep:anyhow"]
-metal = ["model", "candle-core/metal", "candle-nn/metal", "candle-transformers/metal"]
+metal = ["dep:metal", "model", "candle-core/metal", "candle-nn/metal", "candle-transformers/metal"]
 
 [dependencies]
 anyhow = { version = "1", optional = true }
@@ -24,3 +24,5 @@ serde_json = { version = "1", optional = true }
 name = "generate"
 path = "src/bin/generate.rs"
 required-features = ["model"]
+[target.'cfg(target_os = "macos")'.dependencies]
+metal = { version = "0.27", optional = true }

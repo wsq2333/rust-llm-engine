@@ -37,3 +37,7 @@ Approval covers the three commits above. Exact timings and device traces will be
 ### M2 verification
 
 The Metal backend matched all 30 generated IDs across four independent Transformers fixtures, including a natural EOS. Exact context fit and one-token overflow passed. On an Apple M5 with macOS 26.2 (25C56), Candle 0.9.1 and FP32, a warm debug build measured 11.20–12.25 ms from tokenized submission to first token and 87.20–96.73 decode tokens/s on these short prompts. The first cold submission took 3.20 s. These measurements exclude weight loading and tokenization. [Inputs and reference outputs](../../tests/fixtures/smollm2-135m.json)
+
+### M3 verification
+
+On the same M5, the GPU operator read physical pages 3 and 0 and returned the expected causal means of 1, 2 and 4. Four mixed-length requests matched all 30 M2 reference IDs and returned all 32 pool pages. Batch 2 packed one decode row and three prefill rows from two requests. Its Metal capture recorded 30 labeled KV scatter encoders and 30 paged attention encoders in the unsorted device capture, one pair per model layer. The attention kernel reads each history position through the row's block table. [Kernel](../../src/paged/attention.metal) · [Reproduction test](../../tests/paged.rs)

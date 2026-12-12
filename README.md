@@ -96,3 +96,13 @@ MODEL_DIR="$MODEL_DIR" cargo +stable test --locked --features metal --test model
 ```
 
 The reference test uses token IDs generated independently with PyTorch and Transformers. [Pinned model snapshot](https://huggingface.co/HuggingFaceTB/SmolLM2-135M/tree/93efa2f097d58c2a74874c7e644dbc9b0cee75a2) · [Fixture generator](tests/fixtures/reference.py)
+
+## Run paged GPU inference
+
+On Apple Silicon, construct `paged::PagedBackend` with the checkpoint directory, Metal device, page size and page count. Pass it to `EngineCore::new` with matching pool dimensions, enqueue tokenized requests, and advance batches using the same engine API as M2. Each forward pass packs new rows from all scheduled sequences. The Metal attention kernel reads per-layer KV directly through each sequence's block table.
+
+```sh
+MODEL_DIR="$MODEL_DIR" cargo +stable test --locked --features metal --test paged -- --ignored --nocapture
+```
+
+To capture the mixed batch, also set `MTL_CAPTURE_ENABLED=1` and `METAL_TRACE_PATH` to a new absolute path ending in `.gputrace`.

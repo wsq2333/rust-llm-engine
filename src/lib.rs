@@ -3,6 +3,8 @@ mod backend;
 mod engine;
 #[cfg(feature = "model")]
 pub mod model;
+#[cfg(all(feature = "metal", target_os = "macos"))]
+pub mod paged;
 mod pool;
 pub mod replay;
 mod scheduler;
