@@ -1,20 +1,15 @@
 // Added by rust-llm-engine for Candle 0.9.1.
-use metal::{CommandBuffer, MTLCommandBufferStatus as Status};
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Status {
+    Pending,
+    Completed,
+    Error,
+}
 use std::collections::VecDeque;
 
 pub trait SubmittedBuffer {
     fn status(&self) -> Status;
     fn wait(&self);
-}
-
-impl SubmittedBuffer for CommandBuffer {
-    fn status(&self) -> Status {
-        self.as_ref().status()
-    }
-
-    fn wait(&self) {
-        self.wait_until_completed();
-    }
 }
 
 // Retire finished buffers during encoding, but report even early errors at the

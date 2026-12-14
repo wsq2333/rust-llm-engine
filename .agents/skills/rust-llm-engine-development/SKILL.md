@@ -20,7 +20,7 @@ Start at the repository root. Follow AGENTS.md for design approval. Read the rel
 
 ## Streaming and model changes
 
-- Keep blocking preprocessing off the driver and async executor. Bound both running and queued work. Hold the workers, disconnect a caller, saturate intake, and prove ongoing decode advances before releasing workers. Check queue-full responses, slow readers and disconnect cleanup in [server tests](../../../src/bin/server/socket_tests.rs).
+- Keep blocking preprocessing off the driver and async executor. Bound both running and queued work. Hold the workers, disconnect a caller, saturate intake, and prove ongoing decode advances before releasing workers. Check queue-full responses, slow readers and disconnect cleanup in [server tests](../../../src/http/socket_tests.rs).
 - Compare token gaps with and without a rejected prompt burst using [the loopback test](../../../tests/serving.py). Keep the build profile, model and machine fixed. Distinguish tokenizer queue, encode, driver queue and engine wait time. Report measured timing separately from deterministic progress assertions.
 - For a new snapshot, verify asset identities against the intended upstream revision before updating digests. Hash the bytes that are parsed. Test mixed assets and rerun greedy reference cases for contiguous, mixed and warm execution. Keep weights outside Git.
 
@@ -46,6 +46,6 @@ cargo test --locked
 ```
 
 3. For CPU model changes, add `cargo test --locked --features model`. Run the ignored reference test with `--features model --test model -- --ignored` only when the pinned snapshot is available on Linux and MODEL_DIR is set. Report skipped fixtures explicitly.
-4. The current `server` feature enables `metal`, including for its mock socket tests. For GPU-independent changes, use Linux-compatible coverage and flag any inaccessible tests. If a temporary Linux harness isolates mock tests from Metal dependencies, identify the omitted code and report its results separately from the standard suite. Only use the [Metal verification commands](../../../README.md#serve-streaming-requests) on Apple hardware when the change requires real GPU behavior, such as kernel correctness or device synchronization.
+4. Run `cargo test --locked --features http` for the portable HTTP adapter and injected completion checks. The `server` feature still adds Metal. Reserve the [Metal verification commands](../../../README.md#serve-streaming-requests) for kernel correctness and real device validation.
 
 Report the host platform, revision or pending edits tested, features, pass counts and remaining gaps. Distinguish injected failures from real hardware evidence.

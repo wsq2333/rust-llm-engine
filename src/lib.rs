@@ -1,6 +1,8 @@
 //! A manually stepped single-process inference simulator.
 mod backend;
 mod engine;
+#[cfg(feature = "http")]
+pub mod http;
 #[cfg(feature = "model")]
 pub mod model;
 #[cfg(all(feature = "metal", target_os = "macos"))]
@@ -160,7 +162,7 @@ impl std::error::Error for Error {}
 
 /// Cumulative successful work and a snapshot of unique physical page usage.
 #[derive(Clone, Copy, Default, Debug)]
-#[cfg_attr(feature = "server", derive(serde::Serialize))]
+#[cfg_attr(feature = "http", derive(serde::Serialize))]
 pub struct EngineMetrics {
     pub admitted: u64,
     pub queue_micros: u64,

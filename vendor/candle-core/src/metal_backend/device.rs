@@ -1,7 +1,21 @@
 // Modified by rust-llm-engine to check every Metal submission.
 #[path = "completion.rs"]
 mod completion;
-use completion::Completions;
+use completion::{Completions, Status, SubmittedBuffer};
+
+impl SubmittedBuffer for metal::CommandBuffer {
+    fn status(&self) -> Status {
+        match self.as_ref().status() {
+            metal::MTLCommandBufferStatus::Completed => Status::Completed,
+            metal::MTLCommandBufferStatus::Error => Status::Error,
+            _ => Status::Pending,
+        }
+    }
+
+    fn wait(&self) {
+        self.wait_until_completed();
+    }
+}
 use crate::{DType, Result};
 use candle_metal_kernels::Kernels;
 use metal::{Buffer, CommandBuffer, CommandQueue, MTLResourceOptions, NSUInteger};

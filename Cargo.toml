@@ -9,7 +9,8 @@ name = "replay"
 path = "src/bin/replay.rs"
 
 [features]
-server = ["metal","dep:axum","dep:tokio","dep:async-stream","dep:serde"]
+server = ["http", "metal"]
+http = ["dep:tokenizers","dep:anyhow","dep:serde_json","dep:axum","dep:tokio","dep:async-stream","dep:serde"]
 model = ["dep:sha2", "dep:candle-core", "dep:candle-nn", "dep:candle-transformers", "dep:tokenizers", "dep:serde_json", "dep:anyhow"]
 metal = ["dep:metal", "model", "candle-core/metal", "candle-nn/metal", "candle-transformers/metal"]
 

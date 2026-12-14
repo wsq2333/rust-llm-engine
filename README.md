@@ -169,7 +169,7 @@ cargo test --locked --features model
 MODEL_DIR="$MODEL_DIR" RAYON_NUM_THREADS=2 cargo test --locked --features model -- --include-ignored --test-threads=1
 ```
 
-**Supplemental Linux checks.** Four more test cases passed in temporary harnesses outside the standard Cargo suites. The [two socket tests](src/bin/server/socket_tests.rs) ran with Metal startup omitted and verified that blocked tokenizers and a stalled reader did not stop other streams. The [two completion tests](tests/metal_completion.rs) exercised the generic tracker with injected statuses and the Metal 0.27 status enum, with the native adapter omitted. The checked-in `server` feature still enables `metal`. These checks do not establish Linux support for the GPU server.
+**Supplemental Linux checks.** Four more test cases passed in temporary harnesses outside the standard Cargo suites. The [two socket tests](src/http/socket_tests.rs) ran with Metal startup omitted and verified that blocked tokenizers and a stalled reader did not stop other streams. The [two completion tests](tests/metal_completion.rs) exercised the generic tracker with injected statuses and the Metal 0.27 status enum, with the native adapter omitted. The checked-in `server` feature still enables `metal`. These checks do not establish Linux support for the GPU server.
 
 ### Apple Silicon and Metal
 
