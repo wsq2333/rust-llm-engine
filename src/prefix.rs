@@ -99,3 +99,26 @@ impl PrefixCache {
         removed
     }
 }
+
+#[cfg(test)]
+impl PrefixCache {
+    pub(crate) fn paths(&self, size: usize) -> BTreeMap<BlockId, Vec<u32>> {
+        let mut paths = BTreeMap::new();
+        let mut stack = vec![(None, &self.roots, Vec::new())];
+        while let Some((parent, children, path)) = stack.pop() {
+            for (tokens, &id) in children {
+                assert_eq!(tokens.len(), size);
+                assert_eq!(self.nodes[&id].parent, parent);
+                let mut key = path.clone();
+                key.extend(tokens);
+                assert!(
+                    paths.insert(id, key.clone()).is_none(),
+                    "duplicate or cyclic link"
+                );
+                stack.push((Some(id), &self.nodes[&id].children, key));
+            }
+        }
+        assert_eq!(paths.len(), self.nodes.len(), "unreachable cache nodes");
+        paths
+    }
+}

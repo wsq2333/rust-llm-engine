@@ -415,3 +415,6 @@ fn distinct_blocks(plan: &BatchPlan) -> BTreeSet<BlockId> {
         .flat_map(|i| i.blocks.iter().copied())
         .collect()
 }
+
+#[cfg(test)]
+mod randomized;

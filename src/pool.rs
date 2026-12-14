@@ -74,3 +74,26 @@ impl BlockPool {
         }
     }
 }
+
+#[cfg(test)]
+impl BlockPool {
+    pub(crate) fn check_owners(
+        &self,
+        requests: &[usize],
+        cached: &std::collections::BTreeSet<BlockId>,
+        pinned: &std::collections::BTreeSet<BlockId>,
+    ) {
+        let free: std::collections::BTreeSet<_> = self.free.iter().copied().collect();
+        assert_eq!(free.len(), self.free.len(), "duplicate free page");
+        for (i, page) in self.pages.iter().enumerate() {
+            let id = BlockId(i);
+            assert_eq!(page.requests, requests[i], "request refs on {id:?}");
+            assert_eq!(page.cached, cached.contains(&id));
+            assert_eq!(page.batch, pinned.contains(&id));
+            assert_eq!(
+                free.contains(&id),
+                requests[i] == 0 && !cached.contains(&id) && !pinned.contains(&id)
+            );
+        }
+    }
+}
