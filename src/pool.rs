@@ -38,6 +38,12 @@ impl BlockPool {
         let p = &self.pages[id.0];
         p.cached && p.requests == 0 && !p.batch
     }
+    pub fn pins(&self) -> usize {
+        self.pages.iter().filter(|page| page.batch).count()
+    }
+    pub fn cached(&self) -> usize {
+        self.pages.iter().filter(|page| page.cached).count()
+    }
     pub fn cache_only_count(&self) -> usize {
         self.pages
             .iter()

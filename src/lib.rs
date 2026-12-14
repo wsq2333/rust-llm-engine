@@ -1,6 +1,8 @@
 //! A manually stepped single-process inference simulator.
 mod backend;
 mod engine;
+mod metrics;
+pub use metrics::BatchTotals;
 #[cfg(feature = "http")]
 pub mod http;
 #[cfg(feature = "model")]
@@ -117,6 +119,7 @@ struct Request {
     blocks: Vec<BlockId>,
     commitment: usize,
     submitted: std::time::Instant,
+    started: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -164,6 +167,16 @@ impl std::error::Error for Error {}
 #[derive(Clone, Copy, Default, Debug)]
 #[cfg_attr(feature = "http", derive(serde::Serialize))]
 pub struct EngineMetrics {
+    pub accepted: u64,
+    pub terminated: u64,
+    pub output_tokens: u64,
+    pub backend_failures: u64,
+    pub waiting: usize,
+    pub running: usize,
+    pub in_flight: bool,
+    pub batch_pins: usize,
+    pub cached_pages: usize,
+    pub observations: Option<BatchTotals>,
     pub admitted: u64,
     pub queue_micros: u64,
     pub batches: u64,

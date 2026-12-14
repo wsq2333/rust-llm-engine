@@ -86,9 +86,19 @@ impl<B: ModelBackend> EngineCore<B> {
         &self.backend
     }
 
+    /// Enable bounded per-batch host timing for benchmarks.
+    pub fn with_observations(mut self) -> Self {
+        self.metrics.observations = Some(BatchTotals::default());
+        self
+    }
     pub fn metrics(&self) -> EngineMetrics {
         let cache_only_pages = self.pool.cache_only_count();
         EngineMetrics {
+            waiting: self.waiting.len(),
+            running: self.requests.len() - self.waiting.len(),
+            in_flight: self.flight.is_some(),
+            batch_pins: self.pool.pins(),
+            cached_pages: self.pool.cached(),
             free_pages: self.free_pages(),
             cache_only_pages,
             active_pages: self.config.page_count - self.free_pages() - cache_only_pages,
@@ -133,8 +143,10 @@ impl<B: ModelBackend> EngineCore<B> {
                 blocks: Vec::new(),
                 commitment: 0,
                 submitted: std::time::Instant::now(),
+                started: false,
             },
         );
+        self.metrics.accepted += 1;
         self.waiting.push_back(id);
         self.trace.push(TraceEvent::Submit(id));
         Ok(handle)
@@ -171,7 +183,9 @@ impl<B: ModelBackend> EngineCore<B> {
         }
     }
     fn finish(&mut self, id: RequestId, reason: Terminal) {
+        self.metrics.terminated += 1;
         match reason {
+            Terminal::BackendFailure => self.metrics.backend_failures += 1,
             Terminal::Cancelled => self.metrics.cancellations += 1,
             Terminal::SlowConsumer => self.metrics.slow_consumers += 1,
             _ => (),
@@ -267,6 +281,11 @@ impl<B: ModelBackend> EngineCore<B> {
             return Ok(None);
         }
         self.admit();
+        let start = self
+            .metrics
+            .observations
+            .as_ref()
+            .map(|_| std::time::Instant::now());
         let items = scheduler::select(&self.requests, self.config.token_budget);
         if items.is_empty() {
             return Ok(None);
@@ -274,9 +293,38 @@ impl<B: ModelBackend> EngineCore<B> {
         let id = BatchId(self.next_batch);
         let mut plan = BatchPlan { id, items };
         let mut acquired = Vec::new();
-        let result = self
-            .reserve(&mut plan.items, &mut acquired)
-            .and_then(|()| self.backend.submit(&plan));
+        let result = self.reserve(&mut plan.items, &mut acquired).and_then(|()| {
+            let Some(selected) = start else {
+                return self.backend.submit(&plan);
+            };
+            let submitted = std::time::Instant::now();
+            let result = self.backend.submit(&plan);
+            let returned = std::time::Instant::now();
+            if result.is_ok() {
+                let mut prefill_wait_us = 0;
+                for item in &plan.items {
+                    let req = self.requests.get_mut(&item.request).unwrap();
+                    if !req.started {
+                        prefill_wait_us =
+                            prefill_wait_us.max((submitted - req.submitted).as_micros() as u64);
+                        req.started = true;
+                    }
+                }
+                let active_pages =
+                    self.config.page_count - self.pool.free_count() - self.pool.cache_only_count();
+                self.metrics.observations.as_mut().unwrap().record(
+                    &plan,
+                    metrics::BatchObservation {
+                        selected,
+                        submitted,
+                        returned,
+                        active_pages,
+                        prefill_wait_us,
+                    },
+                );
+            }
+            result
+        });
         if let Err(error) = &result
             && !matches!(error, Error::DeviceFailure(_))
         {
@@ -369,6 +417,7 @@ impl<B: ModelBackend> EngineCore<B> {
                 } else if output.tokens.len() == self.config.output_capacity {
                     Some(Terminal::SlowConsumer)
                 } else {
+                    self.metrics.output_tokens += 1;
                     output.tokens.push_back(token);
                     r.generated.push(token);
                     self.trace.push(TraceEvent::Token(item.request, token));
