@@ -2,7 +2,7 @@
 
 A single-process Rust engine for streaming greedy generation from SmolLM2-135M. Linux supports the CPU simulator and contiguous reference model. On Apple Silicon, the engine batches prefill and decode on one Metal GPU and shares complete KV pages across requests with common prompt prefixes.
 
-The crate exposes an embedded library, a deterministic CPU replay, a contiguous-KV reference CLI, and an HTTP streaming server. [Verification by platform](#verification-by-platform) · [Milestone results](docs/designs/2026-12-12-m2-m4-implementation.md#m2-verification)
+The crate exposes an embedded library, a deterministic CPU replay, a contiguous-KV reference CLI, and an HTTP streaming server. [Verification by platform](#verification-by-platform) · [M2–M4 results](docs/designs/2026-12-12-m2-m4-implementation.md#m2-verification) · [M5 Linux results](docs/benchmarks/m5-baseline.md)
 
 ## Run the simulator
 
@@ -83,6 +83,7 @@ The API server would own client connections and streaming. EngineCore would own 
 | M2 | Stream greedy output through a local CLI and compare token IDs with a reference model using contiguous KV storage. |
 | M3 | Run mixed prefill and decode in a single GPU batch using paged KV storage. |
 | M4 | Reuse complete prompt pages through a radix tree and expose HTTP streaming from the engine process. |
+| M5 | [Verify correctness, measure serving behavior and exercise sustained load](docs/designs/2026-12-12-m5-correctness-benchmarking-reliability.md). Linux coverage includes the simulator, real contiguous CPU inference and loopback HTTP with scripted inference. Real GPU validation is deferred. |
 
 The design explains how a request enters a batch, when its pages become reusable, and what evidence each milestone requires. [English high-level design](docs/designs/2026-12-12-single-gpu-engine.en.md) · [Chinese version](docs/designs/2026-12-12-single-gpu-engine.md)
 
@@ -146,9 +147,29 @@ python3 tests/serving.py target/debug/server "$MODEL_DIR"
 
 ## Verification by platform
 
-Use Linux for CPU-only development. Use Apple Silicon when a change requires Metal execution. The following debug-build results cover [commit 27878f6](https://github.com/wsq2333/rust-llm-engine/commit/27878f6). The suites overlap, so their counts should not be added together.
+Use Linux for CPU-only development and Apple Silicon for checks that require Metal. The suites overlap, so their counts should not be added together.
 
-### Linux CPU
+### M5 on Linux
+
+The default suite passed 22 tests. The portable `http` feature passed 26, including socket tests against the same adapter used by `server`. The release suite with `model,http` and the pinned snapshot passed **29 tests, 0 ignored**. This includes 30 greedy token IDs from the original prompts and 28 more IDs with 140 candidate logits at context and page boundaries. The extended simulator replay checked one million actions.
+
+The isolated one-hour soak drained all **287,911 accepted requests** across 12 cycles. An earlier run that overlapped with builds and tests failed when a normal reader received `SlowConsumer`. Under scripted load with eight clients, eight running slots and prefix reuse enabled, the server completed a median 136.55 requests/s. At 240 offered requests/s it returned HTTP 429 for 42.9% of attempts. These rates describe a mock backend with a fixed 1 ms delay per batch.
+
+Run these commands in the Linux checkout. Only the last one needs weights in `MODEL_DIR`.
+
+```sh
+cargo test --locked --features http
+M5_EXTENDED=1 cargo test --release --locked --lib seeded_replay
+RAYON_NUM_THREADS=2 cargo test --release --locked --features model,http -- --include-ignored --test-threads=1
+```
+
+See the [M5 baseline](docs/benchmarks/m5-baseline.md) for reproducible workloads, timings, failure evidence and limitations. `EngineCore::with_observations()` enables fixed-size batch statistics. Scheduling and backend timings measure elapsed host time. The benchmark server runs on loopback with a scripted backend. The production `server` feature still requires Metal. **M5.8 was skipped** and the historical GPU results below have not been reverified for M5.
+
+### Earlier results
+
+The following debug-build results cover [commit 27878f6](https://github.com/wsq2333/rust-llm-engine/commit/27878f6).
+
+#### Linux CPU
 
 We verified the default build on Ubuntu 24.04.4 LTS, x86-64, with Rust 1.98.1. Formatting and Clippy passed. The A/B/C replay finished with all eight pages free and no outstanding commitments.
 
@@ -171,7 +192,7 @@ MODEL_DIR="$MODEL_DIR" RAYON_NUM_THREADS=2 cargo test --locked --features model 
 
 **Supplemental Linux checks.** Four more test cases passed in temporary harnesses outside the standard Cargo suites. The [two socket tests](src/http/socket_tests.rs) ran with Metal startup omitted and verified that blocked tokenizers and a stalled reader did not stop other streams. The [two completion tests](tests/metal_completion.rs) exercised the generic tracker with injected statuses and the Metal 0.27 status enum, with the native adapter omitted. The checked-in `server` feature still enables `metal`. These checks do not establish Linux support for the GPU server.
 
-### Apple Silicon and Metal
+#### Apple Silicon and Metal
 
 The earlier Apple M5 run on macOS 26.2 passed **26 Rust tests** with the `server` feature and ignored tests enabled. This includes the same 18 cases with contiguous inference on Metal, the four socket and injected-status cases, and four GPU-specific cases. The [server verification commands](#serve-streaming-requests) also run a separate Python loopback test.
 

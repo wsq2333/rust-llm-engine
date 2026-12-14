@@ -1,12 +1,12 @@
 # M5 · Correctness, benchmarking and reliability
 
-**Status** Approved 2026-12-14, Linux scope · **Date** 2026-12-12 · **Baseline** `main` at [1bdb28a](https://github.com/wsq2333/rust-llm-engine/commit/1bdb28a) · **Estimated reading time** 8 minutes
+**Status** Linux scope implemented 2026-12-14, M5.8 skipped · **Date** 2026-12-12 · **Baseline** `main` at [1bdb28a](https://github.com/wsq2333/rust-llm-engine/commit/1bdb28a) · **Estimated reading time** 8 minutes
 
 **Context** [Single-process invariants](2026-12-12-single-process-mode.md#invariants-and-how-to-check-them) · [Performance goals](2026-12-12-single-gpu-engine.en.md#performance-evaluation) · [Previous reliability fixes](2026-12-12-inference-reliability.md) · [Platform results](../../README.md#verification-by-platform)
 
 ## Decision
 
-On 2026-12-14 the user approved M5.1–M5.7 and M5.9 and explicitly skipped M5.8. Metal execution, comparisons and soak remain deferred. M5.9 will report the Linux scope only.
+On 2026-12-14 the user approved M5.1–M5.7 and M5.9 and explicitly skipped M5.8. Metal execution, comparisons and soak remain deferred. The [Linux baseline](../benchmarks/m5-baseline.md) records the implemented scope, measurements and limitations. The original acceptance criteria below are retained for future device validation.
 
 Keep the current single-process engine and establish whether it produces the same output across execution paths, how latency and throughput change under load, and whether it can drain safely after sustained pressure and failures. Make Linux the default verification path. Reserve Apple runs for actual Metal behavior.
 
@@ -32,7 +32,7 @@ flowchart LR
     F[Transformers fixtures] --> V
 ```
 
-Use the real [dispatch and completion path](../../src/engine.rs) in every mode. The driver owns engine state. Observers receive records and cannot schedule work or retain pages. A Rust harness drives embedded workloads and a loopback-only test server with a scripted backend. Extend the existing [Python client](../../tests/serving.py) for HTTP workloads. Fast deterministic checks use logical steps and synchronization gates. Only benchmark and soak runs rely on elapsed time.
+Use the real [dispatch and completion path](../../src/engine.rs) in every mode. The driver owns engine state. Observers receive records and cannot schedule work or retain pages. A [Rust harness](../../src/bin/benchmark.rs) drives embedded workloads and a loopback-only test server with a scripted backend. The [benchmark client](../../benchmarks/client.py) shares the HTTP contract with the [real-server checks](../../tests/serving.py) and validates scripted token IDs. Fast deterministic checks use logical steps and synchronization gates. Only benchmark and soak runs rely on elapsed time.
 
 ### Artifacts
 
