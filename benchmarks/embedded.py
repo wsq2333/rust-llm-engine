@@ -24,10 +24,18 @@ def run(mode, length, cap, iterations):
         system["model"] = "SmolLM2-135M@93efa2f097d58c2a74874c7e644dbc9b0cee75a2"
         with (Path(os.environ["MODEL_DIR"]) / "model.safetensors").open("rb") as f:
             system["weights_sha256"] = hashlib.file_digest(f, "sha256").hexdigest()
+    if (
+        sum(result["output_lengths"]) != result["measured_tokens"]
+        or len(result["output_lengths"]) != iterations
+        or result["metrics_including_warmup"]["terminated"] != iterations + 1
+    ):
+        raise RuntimeError("incomplete embedded workload")
     elapsed = sum(result["elapsed_ns"]) / 1e9
     result.update(
         **system,
         ttft_ms=distribution([v / 1e9 for v in result["first_ns"]]),
+        first_gap_ms=distribution([v / 1e9 for v in result["first_gap_ns"]]),
+        subsequent_gap_ms=distribution([v / 1e9 for v in result["later_gaps_ns"]]),
         e2e_ms=distribution([v / 1e9 for v in result["elapsed_ns"]]),
         requests_s=iterations / elapsed,
         tokens_s=result["measured_tokens"] / elapsed,
