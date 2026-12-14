@@ -193,3 +193,106 @@ async fn held_encoders_do_not_block_decode_or_expand_the_queue() -> Result<()> {
     assert_eq!(snapshot["driver_commands"], 0);
     Ok(())
 }
+
+#[test]
+fn an_unrecoverable_backend_closes_the_driver() {
+    struct Broken;
+    impl ModelBackend for Broken {
+        fn eos(&self) -> u32 {
+            0
+        }
+        fn submit(&mut self, _: &BatchPlan) -> Result<(), Error> {
+            Err(Error::DeviceFailure("submit".into()))
+        }
+        fn synchronize_device(&self) -> Result<(), Error> {
+            Err(Error::DeviceFailure("unresolved".into()))
+        }
+        fn completion(&self) -> Option<BatchCompletion> {
+            None
+        }
+        fn forget(&mut self, _: RequestId) {
+            panic!("premature cleanup")
+        }
+        fn release(&mut self) {
+            panic!("released unresolved work")
+        }
+    }
+    let cfg = EngineConfig {
+        context_limit: 8,
+        token_budget: 2,
+        running_limit: 1,
+        waiting_limit: 2,
+        output_capacity: 4,
+        page_size: 2,
+        page_count: 4,
+    };
+    let mut core = EngineCore::new(cfg, Broken).unwrap();
+    let request = core
+        .enqueue(RequestSpec {
+            prompt: vec![1],
+            max_new_tokens: 1,
+        })
+        .unwrap();
+    let (_tx, rx) = mpsc::sync_channel(1);
+    let (progress, obs) = watch::channel(core.metrics());
+    let err = driver(core, Metrics::default(), rx, progress, 1).unwrap_err();
+    assert!(err.to_string().contains("unresolved"));
+    assert!(obs.has_changed().is_err());
+    assert_eq!(request.pop_token(), None);
+}
+
+#[tokio::test]
+async fn intake_preserves_error_classes() {
+    let (tx, rx) = mpsc::sync_channel(1);
+    let intake = Intake::start(tx.clone(), |text| {
+        if text.is_empty() {
+            Err(StatusCode::BAD_REQUEST)
+        } else {
+            Ok(vec![1])
+        }
+    })
+    .unwrap();
+    let send = |prompt: &str| {
+        let (reply, answer) = oneshot::channel();
+        intake
+            .submit(
+                Generate {
+                    prompt: prompt.into(),
+                    max_new_tokens: 1,
+                },
+                reply,
+            )
+            .unwrap();
+        answer
+    };
+    let status = |answer: oneshot::Receiver<_>| async move {
+        tokio::time::timeout(Duration::from_secs(3), answer)
+            .await
+            .unwrap()
+            .unwrap()
+    };
+    assert!(matches!(
+        status(send("")).await,
+        Err(StatusCode::BAD_REQUEST)
+    ));
+    let (reply, first) = oneshot::channel();
+    tx.try_send(Command {
+        spec: RequestSpec {
+            prompt: vec![1],
+            max_new_tokens: 1,
+        },
+        ready: std::time::Instant::now(),
+        reply,
+    })
+    .unwrap();
+    assert!(matches!(
+        status(send("b")).await,
+        Err(StatusCode::TOO_MANY_REQUESTS)
+    ));
+    drop(first);
+    drop(rx);
+    assert!(matches!(
+        status(send("c")).await,
+        Err(StatusCode::SERVICE_UNAVAILABLE)
+    ));
+}
