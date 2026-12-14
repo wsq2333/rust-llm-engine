@@ -70,6 +70,8 @@ pub struct ContiguousBackend {
     device: Device,
     cache: Option<(RequestId, Cache)>,
     completion: Option<BatchCompletion>,
+    #[cfg(test)]
+    last_logits: Option<Tensor>,
 }
 impl ContiguousBackend {
     pub fn load(dir: &Path, device: Device) -> Result<Self> {
@@ -82,6 +84,8 @@ impl ContiguousBackend {
             device,
             cache: None,
             completion: None,
+            #[cfg(test)]
+            last_logits: None,
         })
     }
     pub fn config(&self) -> EngineConfig {
@@ -115,6 +119,10 @@ impl ContiguousBackend {
         let logits = self.model.forward(&input, item.positions.start, cache)?;
         let mut samples = BTreeMap::new();
         if item.sample {
+            #[cfg(test)]
+            {
+                self.last_logits = Some(logits.clone());
+            }
             samples.insert(item.request, logits.argmax(1)?.to_vec1::<u32>()?[0]);
         }
         self.device.synchronize()?;
@@ -192,3 +200,6 @@ mod tests {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod boundaries;

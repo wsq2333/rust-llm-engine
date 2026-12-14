@@ -81,6 +81,11 @@ impl<B: ModelBackend> EngineCore<B> {
         self.cache = Some(PrefixCache::default());
         Ok(self)
     }
+    #[cfg(all(test, feature = "model"))]
+    pub(crate) fn backend(&self) -> &B {
+        &self.backend
+    }
+
     pub fn metrics(&self) -> EngineMetrics {
         let cache_only_pages = self.pool.cache_only_count();
         EngineMetrics {
