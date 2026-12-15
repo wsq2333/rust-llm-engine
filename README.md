@@ -1,8 +1,8 @@
 # rust-llm-engine
 
-A single-process Rust engine for streaming greedy generation from SmolLM2-135M. Linux supports the CPU simulator and contiguous reference model. On Apple Silicon, the engine batches prefill and decode on one Metal GPU and shares complete KV pages across requests with common prompt prefixes.
+A single-process Rust engine for streaming greedy generation from SmolLM2-135M. The contiguous FP32 backend runs on CPU, Metal and CUDA, with CUDA correctness verified on a Colab Tesla T4. On Apple Silicon, the engine batches prefill and decode on one Metal GPU and shares complete KV pages across requests with common prompt prefixes.
 
-The crate exposes an embedded library, a deterministic CPU replay, a contiguous-KV reference CLI, and an HTTP streaming server. [Verification by platform](#verification-by-platform) · [M2–M4 results](docs/designs/2026-12-12-m2-m4-implementation.md#m2-verification) · [M5 Linux results](docs/benchmarks/m5-baseline.md)
+The crate exposes an embedded library, a deterministic CPU replay, a contiguous-KV reference CLI, and an HTTP streaming server. [Verification by platform](#verification-by-platform) · [M2–M4 results](docs/designs/2026-12-12-m2-m4-implementation.md#m2-verification) · [M5 Linux results](docs/benchmarks/m5-baseline.md) · [M6 T4 results](docs/benchmarks/m6-cuda-validation.md)
 
 ## Run the simulator
 
@@ -17,44 +17,46 @@ The trace shows B finishing in iteration 2 and C joining A in iteration 3. In it
 
 The library exposes a manually stepped `EngineCore`. Submit token IDs and a sample script, call `dispatch`, and pass the simulator's `completion` to `complete` when the batch should finish. Request handles support cancellation and bounded token streams. An exhausted script produces EOS. Use `drain_trace` to consume recorded events between steps.
 
-## Planned architecture
+## Architecture
 
-### Single-process MVP
+### Single-process engine
 
 The [single-process design](docs/designs/2026-12-12-single-process-mode.md) defines component ownership, core data structures, and correctness invariants. The [M1 task breakdown](docs/designs/2026-12-12-m1-scheduling-simulator.md) maps the simulator to implementation and acceptance tests.
 
-The request interface, EngineCore, scheduler, KV manager, and model backend run in one Rust process. Prefill computes KV for prompt tokens, and decode uses that KV to generate subsequent tokens. Both run through the same backend, which owns the model weights and KV tensors on one GPU. M1 exercises the same engine loop with a CPU simulator.
+Each engine instance runs in one Rust process and owns one backend. The driver submits requests and advances the engine. The scheduler selects work for each iteration. Prefill builds the prompt's KV state and decode extends it one position at a time.
 
 ```mermaid
 flowchart TD
-    clients["Rust callers · CLI · HTTP clients (M4)"]
-    api["Request interface"]
-    core["EngineCore"]
-    sched["Scheduler"]
-    kv["KV management: BlockPool and PrefixCache"]
-    backend["ModelBackend"]
-    sim["CPU simulator (M1)"]
-    gpu["Single GPU: model weights and KV tensors (M2 onward)"]
-
-    clients <-->|"requests and token streams"| api
-    api -->|"submit or cancel"| core
-    core -->|"tokens and termination reason"| api
-    core <-->|"request progress and batch selection"| sched
-    core <-->|"page reservations and prefix lookup"| kv
-    core -->|"BatchPlan"| backend
-    backend -->|"completion and sampled tokens"| core
-    backend --> sim
-    backend --> gpu
+    embed["Embedded Rust caller"]
+    cli["CLI · replay or generate"]
+    http["HTTP server · tokenizer workers and SSE"]
+    embed <--> api["Request interface · submit, cancel, stream"]
+    cli <--> api
+    http <--> api
+    api <--> core["EngineCore · request state and one in-flight batch"]
+    core <-->|"select work"| sched["Scheduler<br/>Decode and prefill"]
+    core -->|"BatchPlan"| backend["ModelBackend"]
+    backend -->|"BatchCompletion"| core
+    core <-->|"reserve and release"| kv["BlockPool<br/>Optional PrefixCache"]
+    backend --> sim["SimBackend<br/>Scripted CPU replay"]
+    backend --> refkv["ContiguousBackend<br/>One FP32 sequence"]
+    backend --> paged["PagedBackend<br/>Mixed batches and prefix reuse"]
+    refkv --> cpu["CPU"]
+    refkv --> cuda["CUDA · T4 verified"]
+    refkv --> metal["Metal"]
+    paged --> metal
 ```
+
+The three backend branches are alternatives. `replay` uses the simulator, `generate` uses contiguous KV, and `server` uses paged KV on Metal. The [Colab validation](#validate-the-cuda-reference-backend) exercises the same contiguous backend as `generate`. It does not start the HTTP server.
 
 | Component | Responsibility |
 | --- | --- |
-| Request interface | Tokenizes prompts, checks length limits, and gives each caller a handle to stream tokens or cancel. Bounded queues limit pending work and buffered output. |
+| Request interface | Accepts token IDs from the caller or tokenizer, checks length limits and returns a handle for streaming and cancellation. Bounded queues limit pending work and buffered output. |
 | EngineCore | Owns request progress and the single in-flight batch. At each iteration boundary it applies cancellations, commits completed work, and delivers output. |
 | Scheduler | Selects one input position per active decode, then uses the remaining token budget for chunks of waiting prompts. |
 | BlockPool | Tracks page capacity, reservations, and references on the CPU. A page can be reused when requests, the prefix cache, and in-flight work have all released it. |
 | PrefixCache | Uses a radix tree to find complete KV pages shared with an earlier prompt. A hit lets the scheduler skip those prefill positions. |
-| ModelBackend | Executes a batch plan and reports completion. The simulator controls completion timing for tests. The GPU backend runs the model, stores the KV tensors, and returns greedily selected tokens. |
+| ModelBackend | Executes a batch plan and reports completion. The simulator controls completion timing for tests. The contiguous and paged backends own the model weights and KV tensors and return greedy samples. |
 
 ### Embedded and standalone entry points
 
@@ -64,13 +66,16 @@ Consider a Cargo workspace when a component needs an independent deployment life
 
 ### Future multi-process deployment
 
-Beyond the MVP, we are considering a standalone API server, an EngineCore process, a scheduler process, and one or more worker processes for prefill and decode.
+One possible deployment separates the API server, EngineCore, scheduler and workers into processes. The diagram shows workers specialized by phase.
 
 ```mermaid
-flowchart LR
+flowchart TD
     api["API server"] <-->|"requests, cancellations, tokens"| core["EngineCore"]
-    core <-->|"request progress and batch plans"| sched["Scheduler"]
-    core <-->|"batch dispatch and results"| workers["Prefill / decode workers"]
+    core <-->|"progress and batch plans"| sched["Scheduler"]
+    core <-->|"prompt batches and results"| prefill["Prefill workers"]
+    core <-->|"decode steps and results"| decode["Decode workers"]
+    prefill -.->|"KV handoff"| decode
+    decode -.->|"release acknowledgement"| prefill
 ```
 
 The API server would own client connections and streaming. EngineCore would own request lifecycles, consult the scheduler for each batch, and dispatch work to the workers. The workers could handle both phases or specialize by phase. Separate prefill and decode workers would need a way for the decode worker to access the KV produced during prefill and acknowledge when those pages can be released.
@@ -83,8 +88,8 @@ The API server would own client connections and streaming. EngineCore would own 
 | M2 | Stream greedy output through a local CLI and compare token IDs with a reference model using contiguous KV storage. |
 | M3 | Run mixed prefill and decode in a single GPU batch using paged KV storage. |
 | M4 | Reuse complete prompt pages through a radix tree and expose HTTP streaming from the engine process. |
-| M5 | [Verify correctness, measure serving behavior and exercise sustained load](docs/designs/2026-12-12-m5-correctness-benchmarking-reliability.md). Linux coverage includes the simulator, real contiguous CPU inference and loopback HTTP with scripted inference. Real GPU validation is deferred. |
-| M6 Phase A | [Run the contiguous FP32 reference backend on CUDA](docs/designs/2026-12-15-m6-phase-a.md) and collect numerical evidence on Colab. GPU execution is pending. |
+| M5 | [Verify correctness, measure serving behavior and exercise sustained load](docs/designs/2026-12-12-m5-correctness-benchmarking-reliability.md). Linux coverage includes the simulator, real contiguous CPU inference and loopback HTTP with scripted inference. The M5.8 Metal serving checks remain deferred. |
+| M6 Phase A | [CUDA reference inference](docs/designs/2026-12-15-m6-phase-a.md) passed [correctness validation on a Colab Tesla T4](docs/benchmarks/m6-cuda-validation.md) with CUDA Toolkit 12.6. |
 
 The design explains how a request enters a batch, when its pages become reusable, and what evidence each milestone requires. [English high-level design](docs/designs/2026-12-12-single-gpu-engine.en.md) · [Chinese version](docs/designs/2026-12-12-single-gpu-engine.md)
 
@@ -103,7 +108,9 @@ The reference test uses token IDs generated independently with PyTorch and Trans
 
 [Open in Colab](https://colab.research.google.com/github/wsq2333/rust-llm-engine/blob/main/notebooks/colab_gpu_validation.ipynb) · [Notebook source](notebooks/colab_gpu_validation.ipynb) · [Validation procedure and results](docs/benchmarks/m6-cuda-validation.md)
 
-Select a single NVIDIA GPU runtime and **Run all**. The notebook resolves the requested revision, installs Rust, downloads the pinned model and offers a ZIP of the results. Set `REVISION` to the full Git SHA for a repeatable run. The checkout must contain Phase A. The locked CUDA dependencies support CUDA Toolkit 12.6.
+Select a single T4 runtime, keep `MODE="correctness"` and `USE_CUDA_126=True`, then choose **Run all**. The notebook selects CUDA Toolkit 12.6 for this session. If needed, it downloads about 660 MiB of NVIDIA components and verifies their SHA-256 hashes. Allow at least 6 GiB free. The driver can still report CUDA 13.0 in `nvidia-smi`. Check that `nvcc --version` reports release 12.6.
+
+Leave `REVISION` blank to test the current `main` commit or set it to `00748cfa91b1d35b7bebb450aa92395807acbda6` to repeat the verified run. Save the result ZIP from `/content` before disconnecting. Only a complete correctness run can report **PASS**.
 
 On a CUDA host with `MODEL_DIR` exported, run from a clean checkout.
 
@@ -165,6 +172,12 @@ python3 tests/serving.py target/debug/server "$MODEL_DIR"
 ## Verification by platform
 
 Use Linux for CPU-only development and Apple Silicon for checks that require Metal. The suites overlap, so their counts should not be added together.
+
+### M6 Phase A on Colab · Tesla T4
+
+On 2026-12-15, [commit 00748cf](https://github.com/wsq2333/rust-llm-engine/commit/00748cfa91b1d35b7bebb450aa92395807acbda6) passed all four stages on `cuda:0` with driver 580.82.07 and nvcc 12.6.85. SmolLM2-135M matched **58/58 greedy token IDs** across four prompts and ten boundary cases. **140/140 candidate logits** met the FP32 tolerance. The run also verified eight-token CLI generation, cancellation before publication, KV cleanup and a fresh request on the same engine.
+
+The [validation record](docs/benchmarks/m6-cuda-validation.md) covers single-sequence correctness. CUDA batching, paged attention, HTTP serving and throughput remain outside Phase A.
 
 ### M5 on Linux
 

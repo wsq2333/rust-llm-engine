@@ -12,19 +12,54 @@ from validate_cuda import SNAPSHOT, Incomplete, Run, check_evidence, check_test
 
 
 def record(run_id, suite="prompts"):
-    return dict(
-        run_id=run_id,
-        suite=suite,
-        device="cuda:0",
-        dtype="f32",
-        snapshot=SNAPSHOT,
-        cases=4 if suite == "prompts" else 10,
-        tokens=30 if suite == "prompts" else 28,
-        logits=0 if suite == "prompts" else 140,
-    )
+    return {
+        "run_id": run_id,
+        "suite": suite,
+        "device": "cuda:0",
+        "dtype": "f32",
+        "snapshot": SNAPSHOT,
+        "cases": 4 if suite == "prompts" else 10,
+        "tokens": 30 if suite == "prompts" else 28,
+        "logits": 0 if suite == "prompts" else 140,
+    }
 
 
 class ValidationTest(unittest.TestCase):
+    def test_t4_preflight_uses_compiler_version_with_the_same_driver(self):
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            chdir(tmp),
+            redirect_stdout(io.StringIO()),
+            patch("validate_cuda.shutil.which", return_value="/bin/tool"),
+        ):
+            for release, version, code in (
+                ("13.0", "13.0.88", 2),
+                ("12.6", "12.6.85", 0),
+            ):
+                run = Run("preflight")
+                run.env["CUDA_VISIBLE_DEVICES"] = "0"
+                output = [
+                    "rustc",
+                    "cargo",
+                    f"Cuda compilation tools, release {release}, V{version}",
+                    "Tesla T4, GPU-test, 7.5, 580.82.07, 14913",
+                ]
+                with (
+                    patch.object(run, "checkout"),
+                    patch.object(run, "command", side_effect=output),
+                    patch.object(run, "test", return_value="cuda:0") as probe,
+                ):
+                    self.assertEqual(run.run(), code)
+                report = (run.directory / "report.md").read_text()
+                for field in ("Tesla T4", "580.82.07", version, "INCOMPLETE"):
+                    self.assertIn(field, report)
+                if code == 2:
+                    self.assertIn("USE_CUDA_126", report)
+                    probe.assert_not_called()
+                else:
+                    self.assertEqual(run.env["CUDA_COMPUTE_CAP"], "75")
+                    probe.assert_called_once()
+
     def test_filter_must_execute_one_test(self):
         summary = "test result: ok. 1 passed; 0 failed; 0 ignored; 3 filtered out;"
         marker = "M6_PROBE "
@@ -40,18 +75,18 @@ class ValidationTest(unittest.TestCase):
 
     def test_stale_partial_or_wrong_execution(self):
         for change in (
-            dict(run_id="old"),
-            dict(tokens=29),
-            dict(suite="boundaries"),
-            dict(cases=None),
+            {"run_id": "old"},
+            {"tokens": 29},
+            {"suite": "boundaries"},
+            {"cases": None},
         ):
             with self.assertRaises(Incomplete):
                 check_evidence(record("new") | change, "new", "prompts")
         for change in (
-            dict(device="cpu"),
-            dict(device="cuda:1"),
-            dict(dtype="f16"),
-            dict(snapshot="unknown"),
+            {"device": "cpu"},
+            {"device": "cuda:1"},
+            {"dtype": "f16"},
+            {"snapshot": "unknown"},
         ):
             with self.assertRaises(RuntimeError):
                 check_evidence(record("new") | change, "new", "prompts")

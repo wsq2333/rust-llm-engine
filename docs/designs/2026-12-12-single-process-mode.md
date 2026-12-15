@@ -2,13 +2,13 @@
 
 **Status** M1–M4 implemented and verified · **Date** 2026-12-12 · **Design baseline** main at `3093438` · **Reading time** About seven minutes
 
-The [proposed project architecture](../../README.md#planned-architecture) shows the deployment boundaries. The [high-level design](2026-12-12-single-gpu-engine.en.md) describes the four milestones. The [M1 implementation tasks](2026-12-12-m1-scheduling-simulator.md#implementation-tasks-in-dependency-order) build the first executable version of the loop described here.
+The [project architecture](../../README.md#architecture) shows the deployment boundaries. The [high-level design](2026-12-12-single-gpu-engine.en.md) describes the four milestones. The [M1 implementation tasks](2026-12-12-m1-scheduling-simulator.md#implementation-tasks-in-dependency-order) build the first executable version of the loop described here.
 
 ## Goals
 
 Let concurrent callers stream greedy output from one fixed model on one GPU. A new prompt can join while another request is decoding. Each request must see its own causal history, regardless of batch composition, physical page placement, or reuse of an identical prefix. Cancellation must stop further token publication while allowing outstanding device reads to finish safely.
 
-M1 proves scheduling and ownership using token IDs and scripted completions on a CPU. M2 establishes a contiguous-KV reference for real model output. M3 uses that reference to check mixed batches and paged KV on the GPU. M4 adds prefix reuse and HTTP streaming in the same process. The proposed standalone API server and worker processes are a future deployment option.
+M1 proves scheduling and ownership using token IDs and scripted completions on a CPU. M2 establishes a contiguous-KV reference for real model output. [M6 Phase A](../benchmarks/m6-cuda-validation.md) verified that same single-sequence path on a CUDA T4. M3 uses that reference to check mixed batches and paged KV on the GPU. M4 adds prefix reuse and HTTP streaming in the same process. The proposed standalone API server and worker processes are a future deployment option.
 
 ## Execution and ownership
 
@@ -31,7 +31,7 @@ One Cargo package provides a library and CLI. The request interface accepts comm
 
 ## Proposed Rust data model
 
-These are proposed types and fields. Page IDs identify metadata on the CPU. The backend owns the corresponding tensors when GPU paging arrives.
+These are proposed types and fields. Page IDs identify metadata on the CPU. The backend owns the corresponding tensors on the Metal paged path.
 
 | Type and owner | Main fields and meaning | Introduced |
 | --- | --- | --- |

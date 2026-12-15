@@ -4,6 +4,7 @@ import argparse
 import hashlib
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -78,11 +79,17 @@ class Run:
             tmp = dest.with_suffix(".tmp")
             tmp.write_text(json.dumps(value, indent=2) + "\n")
             tmp.replace(dest)
+        gpu = self.info.get("gpu", {})
         lines = [
             "# M6 Phase A · " + self.result["status"],
             f"Run {self.directory.name} · {self.mode} · {self.stage}",
             "Revision " + self.info.get("git_commit", "unknown"),
-            "GPU " + self.info.get("gpu", {}).get("name", "unknown"),
+            (
+                f"GPU {gpu.get('name', 'unknown')} · compute capability "
+                f"{gpu.get('compute_cap', 'unknown')} · driver "
+                f"{gpu.get('driver_version', 'unknown')} · nvcc "
+                f"{self.info.get('nvcc_version', 'unknown')}"
+            ),
             "Completed stages " + ", ".join(self.result["stages"]),
             self.result.get("detail", ""),
         ]
@@ -92,6 +99,7 @@ class Run:
         # GNU timeout terminates the process group, including cargo's children.
         proc = subprocess.run(
             ["timeout", "--kill-after=10", str(seconds), *args],
+            check=False,
             env=self.env,
             text=True,
             capture_output=True,
@@ -144,6 +152,17 @@ class Run:
                 raise Incomplete(f"missing {tool} on PATH")
         for tool in ("rustc", "cargo", "nvcc"):
             self.info[tool] = self.command(tool, "--version")
+        version = re.search(r"\brelease (\d+\.\d+),(?: V([\d.]+))?", self.info["nvcc"])
+        if version:
+            self.info["nvcc_version"] = version[2] or version[1]
+        fields = "name,uuid,compute_cap,driver_version,memory.free"
+        gpu = self.command(
+            "nvidia-smi", "--query-gpu=" + fields, "--format=csv,noheader,nounits"
+        ).splitlines()
+        if len(gpu) != 1:
+            raise Incomplete("this profile requires one NVIDIA GPU")
+        data = dict(zip(fields.split(","), gpu[0].split(", "), strict=True))
+        self.info["gpu"] = data
         # cudarc 0.16.6 selects its bindings from nvcc at build time.
         supported = {
             "11.4",
@@ -161,16 +180,11 @@ class Run:
             "12.8",
             "12.9",
         }
-        if not any(f"release {v}," in self.info["nvcc"] for v in supported):
-            raise Incomplete("unsupported nvcc for locked cudarc 0.16.6, try CUDA 12.6")
-        fields = "name,uuid,compute_cap,driver_version,memory.free"
-        gpu = self.command(
-            "nvidia-smi", "--query-gpu=" + fields, "--format=csv,noheader,nounits"
-        ).splitlines()
-        if len(gpu) != 1:
-            raise Incomplete("this profile requires one NVIDIA GPU")
-        data = dict(zip(fields.split(","), gpu[0].split(", "), strict=True))
-        self.info["gpu"] = data
+        if not version or version[1] not in supported:
+            raise Incomplete(
+                "Unsupported nvcc for locked cudarc 0.16.6. Select CUDA Toolkit 12.6 "
+                "on PATH or enable USE_CUDA_126 in the Colab notebook."
+            )
         mask = self.env.get("CUDA_VISIBLE_DEVICES", "0")
         if mask not in ("0", data["uuid"]):
             raise Incomplete("CUDA visibility does not match device 0")
@@ -255,7 +269,7 @@ class Run:
         except (Incomplete, FileNotFoundError, KeyboardInterrupt) as exc:
             self.result["detail"] = str(exc) or "interrupted"
             return 2
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001 - Record any runner failure in the ZIP.
             self.result.update(status="FAIL", detail=str(exc))
             return 1
         finally:
