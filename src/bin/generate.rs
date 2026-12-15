@@ -1,7 +1,7 @@
 use anyhow::{Result, anyhow, ensure};
-use candle_core::Device;
 use rust_llm_engine::{
     EngineCore, RequestSpec,
+    device::DeviceSpec,
     model::{ContiguousBackend, tokenizer},
 };
 use std::{
@@ -13,10 +13,15 @@ use std::{
 
 fn main() -> Result<()> {
     let args: Vec<_> = env::args().skip(1).collect();
+    let (spec, args) = match args.as_slice() {
+        [flag, value, rest @ ..] if flag == "--device" => (value.parse::<DeviceSpec>()?, rest),
+        args => (DeviceSpec::default_for_build()?, args),
+    };
     ensure!(
         args.len() == 3,
-        "usage: generate SNAPSHOT_DIR PROMPT MAX_NEW_TOKENS"
+        "usage: generate [--device cpu|cuda:N|metal:N] SNAPSHOT_DIR PROMPT MAX_NEW_TOKENS"
     );
+    let device = spec.resolve()?;
     let dir = Path::new(&args[0]);
     let tokenizer = tokenizer(dir)?;
     let ids = tokenizer
@@ -24,12 +29,8 @@ fn main() -> Result<()> {
         .map_err(|e| anyhow!("{e}"))?
         .get_ids()
         .to_vec();
-    let device = if cfg!(feature = "metal") {
-        Device::new_metal(0)?
-    } else {
-        Device::Cpu
-    };
     let backend = ContiguousBackend::load(dir, device)?;
+    eprintln!("model=SmolLM2-135M device={spec} dtype=f32 backend=contiguous");
     let mut core = EngineCore::new(backend.config(), backend)?;
     let started = Instant::now();
     let req = core.enqueue(RequestSpec {

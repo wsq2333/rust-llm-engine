@@ -1,5 +1,7 @@
 //! A manually stepped single-process inference simulator.
 mod backend;
+#[cfg(feature = "model")]
+pub mod device;
 mod engine;
 mod metrics;
 pub use metrics::BatchTotals;
