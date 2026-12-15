@@ -75,6 +75,14 @@ pub struct ContiguousBackend {
 }
 impl ContiguousBackend {
     pub fn load(dir: &Path, device: Device) -> Result<Self> {
+        // Keep global Candle settings under the caller's control.
+        #[cfg(feature = "cuda")]
+        if device.is_cuda() {
+            ensure!(
+                !candle_core::cuda::gemm_reduced_precision_f32(),
+                "contiguous CUDA reference requires full FP32 GEMM"
+            );
+        }
         let (config, vb) = weights(dir, &device)?;
         let model = Llama::load(vb, &config)?;
         finish_loading(&device)?;
@@ -105,6 +113,7 @@ impl ContiguousBackend {
             anyhow::bail!("expected one sequence");
         };
         if item.positions.start == 0 {
+            ensure!(self.cache.is_none(), "previous contiguous KV still owned");
             self.cache = Some((
                 item.request,
                 Cache::new(true, DType::F32, &self.config, &self.device)?,
@@ -117,6 +126,13 @@ impl ContiguousBackend {
         ensure!(*owner == item.request, "contiguous KV owner mismatch");
         let input = Tensor::new(item.inputs.as_slice(), &self.device)?.unsqueeze(0)?;
         let logits = self.model.forward(&input, item.positions.start, cache)?;
+        ensure!(
+            logits.device().same_device(&self.device) && logits.dtype() == DType::F32,
+            "expected FP32 logits on {:?}, got {:?} on {:?}",
+            self.device.location(),
+            logits.dtype(),
+            logits.device().location()
+        );
         let mut samples = BTreeMap::new();
         if item.sample {
             #[cfg(test)]
@@ -167,6 +183,10 @@ impl ModelBackend for ContiguousBackend {
     fn forget(&mut self, id: RequestId) {
         if self.cache.as_ref().is_some_and(|(owner, _)| *owner == id) {
             self.cache = None;
+            #[cfg(test)]
+            {
+                self.last_logits = None;
+            }
         }
     }
     fn completion(&self) -> Option<BatchCompletion> {
@@ -203,3 +223,6 @@ mod tests {
 
 #[cfg(test)]
 mod boundaries;
+
+#[cfg(test)]
+mod lifecycle;

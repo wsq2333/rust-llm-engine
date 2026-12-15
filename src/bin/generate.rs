@@ -41,7 +41,12 @@ fn main() -> Result<()> {
     let mut count = 0;
     let mut first = None;
     while req.terminal().is_none() {
-        core.dispatch()?;
+        if let Err(error) = core.dispatch() {
+            // A failed submission may still own device work. Never retry the
+            // prompt or publish a sample from an uncertain batch.
+            core.try_synchronize()?;
+            return Err(error.into());
+        }
         core.complete(
             core.completion()
                 .ok_or_else(|| anyhow!("missing completion"))?,

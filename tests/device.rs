@@ -1,6 +1,19 @@
 #![cfg(feature = "model")]
 use rust_llm_engine::device::DeviceSpec;
 
+#[cfg(feature = "cuda")]
+#[test]
+#[ignore = "requires a CUDA device"]
+fn cuda_tensor_probe() -> anyhow::Result<()> {
+    let device = DeviceSpec::Cuda(0).resolve()?;
+    let output = candle_core::Tensor::new(&[2.0f32, 3.0], &device)?.sqr()?;
+    assert!(output.device().same_device(&device));
+    assert_eq!(output.to_vec1::<f32>()?, [4., 9.]);
+    device.synchronize()?;
+    println!("M6_PROBE cuda:0");
+    Ok(())
+}
+
 #[test]
 fn device_syntax_and_defaults() {
     for input in ["cpu", "cuda:0", "cuda:1", "metal:0"] {
