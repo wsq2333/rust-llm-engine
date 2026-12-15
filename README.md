@@ -84,6 +84,7 @@ The API server would own client connections and streaming. EngineCore would own 
 | M3 | Run mixed prefill and decode in a single GPU batch using paged KV storage. |
 | M4 | Reuse complete prompt pages through a radix tree and expose HTTP streaming from the engine process. |
 | M5 | [Verify correctness, measure serving behavior and exercise sustained load](docs/designs/2026-12-12-m5-correctness-benchmarking-reliability.md). Linux coverage includes the simulator, real contiguous CPU inference and loopback HTTP with scripted inference. Real GPU validation is deferred. |
+| M6 Phase A | [Run the contiguous FP32 reference backend on CUDA](docs/designs/2026-12-15-m6-phase-a.md) and collect numerical evidence on Colab. GPU execution is pending. |
 
 The design explains how a request enters a batch, when its pages become reusable, and what evidence each milestone requires. [English high-level design](docs/designs/2026-12-12-single-gpu-engine.en.md) · [Chinese version](docs/designs/2026-12-12-single-gpu-engine.md)
 
@@ -97,6 +98,22 @@ MODEL_DIR="$MODEL_DIR" cargo +stable test --locked --features metal --test model
 ```
 
 The reference test uses token IDs generated independently with PyTorch and Transformers. [Pinned model snapshot](https://huggingface.co/HuggingFaceTB/SmolLM2-135M/tree/93efa2f097d58c2a74874c7e644dbc9b0cee75a2) · [Fixture generator](tests/fixtures/reference.py)
+
+## Validate the CUDA reference backend
+
+[Open in Colab](https://colab.research.google.com/github/wsq2333/rust-llm-engine/blob/main/notebooks/colab_gpu_validation.ipynb) · [Notebook source](notebooks/colab_gpu_validation.ipynb) · [Validation procedure and results](docs/benchmarks/m6-cuda-validation.md)
+
+Select a single NVIDIA GPU runtime and **Run all**. The notebook resolves the requested revision, installs Rust, downloads the pinned model and offers a ZIP of the results. Set `REVISION` to the full Git SHA for a repeatable run. The checkout must contain Phase A. The locked CUDA dependencies support CUDA Toolkit 12.6.
+
+On a CUDA host with `MODEL_DIR` exported, run from a clean checkout.
+
+```sh
+cargo run --locked --release --features cuda --bin generate -- \
+    --device cuda:0 "$MODEL_DIR" "The capital of France is" 8
+./scripts/validate_cuda.sh correctness
+```
+
+The CLI accepts `--device cpu`, `--device cuda:N` and `--device metal:N` before the existing arguments. A build with one accelerator defaults to that accelerator's device 0. With both features enabled, select the device explicitly. An unavailable device returns an error. CUDA supports one sequence with contiguous KV storage. Paged inference and the production HTTP server still require Metal.
 
 ## Run paged GPU inference
 

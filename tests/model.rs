@@ -1,24 +1,39 @@
 #![cfg(feature = "model")]
 use anyhow::{Result, anyhow, ensure};
-use candle_core::Device;
+#[path = "support/evidence.rs"]
+mod evidence;
 use rust_llm_engine::{
     EngineCore, Error, RequestSpec, Terminal,
-    model::{ContiguousBackend, tokenizer},
+    device::DeviceSpec,
+    model::{ContiguousBackend, SNAPSHOT, tokenizer},
 };
 use std::{env, path::PathBuf, time::Instant};
 
-/// Uses the local pinned snapshot. Set MODEL_DIR and run with --ignored.
+#[cfg(not(feature = "metal"))]
 #[test]
 #[ignore = "requires the pinned model assets"]
-fn contiguous_matches_reference() -> Result<()> {
+fn contiguous_cpu_matches_reference() -> Result<()> {
+    check_reference(DeviceSpec::Cpu)
+}
+
+#[cfg(feature = "metal")]
+#[test]
+#[ignore = "requires Metal and the pinned model assets"]
+fn contiguous_metal_matches_reference() -> Result<()> {
+    check_reference(DeviceSpec::Metal(0))
+}
+
+#[cfg(feature = "cuda")]
+#[test]
+#[ignore = "requires CUDA and the pinned model assets"]
+fn contiguous_cuda_matches_reference() -> Result<()> {
+    check_reference(DeviceSpec::Cuda(0))
+}
+
+fn check_reference(spec: DeviceSpec) -> Result<()> {
     let dir = PathBuf::from(env::var("MODEL_DIR")?);
     let tokenizer = tokenizer(&dir)?;
-    let device = if cfg!(feature = "metal") {
-        Device::new_metal(0)?
-    } else {
-        Device::Cpu
-    };
-    let model = ContiguousBackend::load(&dir, device)?;
+    let model = ContiguousBackend::load(&dir, spec.resolve()?)?;
     let mut cfg = model.config();
     let cases: serde_json::Value =
         serde_json::from_str(include_str!("fixtures/smollm2-135m.json"))?;
@@ -40,7 +55,9 @@ fn contiguous_matches_reference() -> Result<()> {
             .unwrap_err(),
         Error::InvalidRequest
     );
-    for case in cases.iter().take(1).chain(cases) {
+    let mut matched = 0;
+    // Exercise a repeated prompt without inflating the corpus count.
+    for (index, case) in cases.iter().take(1).chain(cases).enumerate() {
         let prompt = case["prompt"].as_str().unwrap();
         let inputs = tokenizer
             .encode(prompt, false)
@@ -66,23 +83,49 @@ fn contiguous_matches_reference() -> Result<()> {
             )?;
             while let Some(t) = h.pop_token() {
                 first.get_or_insert_with(Instant::now);
+                assert_eq!(
+                    Some(&t),
+                    expected.get(samples.len()),
+                    "{spec} case {index} position {}",
+                    expected_inputs.len() + samples.len() - 1
+                );
                 samples.push(t);
             }
         }
-        assert_eq!(samples, expected, "{prompt}");
+        assert_eq!(samples, expected, "{spec} case {index}");
         let reason = if samples.last() == Some(&0) {
             Terminal::Eos
         } else {
             Terminal::Length
         };
         assert_eq!(h.terminal(), Some(reason));
-        ensure!(engine.committed_pages() == 0, "leaked commitment");
+        let m = engine.metrics();
+        ensure!(
+            m.accepted == m.terminated
+                && !m.in_flight
+                && m.active_pages == 0
+                && m.batch_pins == 0
+                && m.committed_pages == 0,
+            "incomplete request cleanup"
+        );
+        if index > 0 {
+            matched += samples.len();
+        }
         let first = first.unwrap();
         println!(
-            "{prompt:?} output={samples:?} ttft_ms={:.2} decode_tok_s={:.2}",
+            "case={index} output={samples:?} ttft_ms={:.2} decode_tok_s={:.2}",
             (first - start).as_secs_f64() * 1e3,
             (samples.len() - 1) as f64 / first.elapsed().as_secs_f64()
         );
     }
+    assert_eq!((cases.len(), matched), (4, 30));
+    evidence::emit(
+        "prompts",
+        &spec.to_string(),
+        SNAPSHOT,
+        cases.len(),
+        matched,
+        0,
+    );
     Ok(())
 }
